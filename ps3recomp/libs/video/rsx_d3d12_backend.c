@@ -14111,8 +14111,8 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
  * VCACHE=0 -> v59 path. VCACHE_MB=<n> (default 768). Log: [VCACHE] every 600 frames. */
 static int s_vc_xxh;                       /* v180, defined with vc_hash_bytes */
 #define VC_CLASSES 9                       /* 1 KB .. 256 KB blocks */
-#define VC_ENTS (1u << 19)
-#define VC_HT (1u << 21)
+#define VC_ENTS (1u << 20)
+#define VC_HT (1u << 22)
 #define VC_COPIES 65536
 typedef struct { u64 key; u32 blk, data, last, fr; int prev, next; u8 cls, live; } VcEnt;   /* v188 fr = frame of its last LRU placement */
 /* v188: hash-table slot carries the key and the entry's data offset, so a hit costs ONE random cache line
@@ -14136,7 +14136,7 @@ static int vc_on(void)
       fprintf(stderr, "[VCACHE] v180 key hash: %s (VC_XXH)%c", s_vc_xxh ? "XXH3-64" : "old mix", 10); }
     { const char* e = getenv("VCACHE"); if (e && *e == '0') { fprintf(stderr, "[VCACHE] off%c", 10); return 0; } }
     if (!s_d3d.device) { on = -1; return 0; }
-    long mb = 768; { const char* e = getenv("VCACHE_MB"); if (e) mb = atol(e); }
+    long mb = 1536; { const char* e = getenv("VCACHE_MB"); if (e) mb = atol(e); }
     for (; mb >= 128; mb /= 2) {
         D3D12_HEAP_PROPERTIES hp; memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC bd; memset(&bd, 0, sizeof bd);
