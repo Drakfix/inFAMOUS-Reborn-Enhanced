@@ -521,6 +521,7 @@ static MItem s_mi[] = {
     { "UI_FPS_CAP",      "Frame Rate Limit",   0, 6, { "0", "60", "50", "45", "40", "30" }, { "Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed */
     { "KBM_GLYPHS",      "Button Prompts",     0, 3, { "1", "0", "2" }, { "Automatic", "Controller", "Keyboard & Mouse" } },
     { "PAD_MOUSE_SPEED", "Mouse Speed",        0, 5, { "900", "650", "450", "325", "225" }, { "1 (Slow)", "2", "3", "4", "5 (Fast)" } },
+    { "PAD_RUN_DEFAULT", "Default Movement",   1, 2, { "0", "1" }, { "Walk (Shift: Run)", "Run (Shift: Walk)" } },
     { "RES_SCALE",       "Resolution",         1, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
     { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
     { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
@@ -545,8 +546,31 @@ static MItem s_mi[] = {
                                                       { "English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean (text)", "Chinese (text)" } },
 };
 #define MI_N ((int)(sizeof s_mi / sizeof s_mi[0]))
-enum { MR_RESUME = MI_N, MR_QUIT = MI_N + 1, MR_N = MI_N + 2 };
-static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_note;
+enum { MC_FIRST = 3, MC_END = 6 };   /* KBM_GLYPHS, PAD_MOUSE_SPEED, PAD_RUN_DEFAULT */
+enum { MR_RESUME = MI_N, MR_QUIT = MI_N + 1, MR_CONTROLS = MI_N + 2, MR_CTRL_BACK = MI_N + 3, MR_N = MI_N + 2 };
+static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_note, s_controls_page;
+static int menu_visible_rows(void)
+{
+    if (s_controls_page) return (MC_END - MC_FIRST) + 1;
+    return MI_N - (MC_END - MC_FIRST) + 1 + 2;
+}
+static int menu_item_at_row(int r)
+{
+    if (s_controls_page) {
+        const int n = MC_END - MC_FIRST;
+        if (r >= 0 && r < n) return MC_FIRST + r;
+        if (r == n) return MR_CTRL_BACK;
+        return -1;
+    }
+    if (r < 0) return -1;
+    if (r < MC_FIRST) return r;
+    if (r == MC_FIRST) return MR_CONTROLS;
+    const int idx = r - 1 + (MC_END - MC_FIRST);
+    if (idx < MI_N) return idx;
+    if (idx == MI_N) return MR_RESUME;
+    if (idx == MI_N + 1) return MR_QUIT;
+    return -1;
+}
 static ULONGLONG s_menu_t_open;
 static unsigned s_menu_prev;
 static float s_row_y0[MR_N], s_row_y1[MR_N], s_row_x0, s_row_x1, s_hint_r[4];
@@ -601,13 +625,13 @@ static void menu_init(HWND hwnd)
 }
 static void menu_open(void)
 {
-    s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
+    s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_controls_page = 0; s_menu_t_open = GetTickCount64();
     s_menu_prev = 0xFFFFFFFFu;
     fprintf(stderr, "[settings] menu open\n");
 }
 static void menu_close(void)
 {
-    s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0;
+    s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0; s_controls_page = 0;
     int dirty = 0; for (int i = 0; i < MI_N; i++) if (s_mi[i].cur != s_mi[i].saved) dirty = 1;
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
@@ -701,28 +725,44 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
             if (s_menu_quitonly) { menu_close(); return 0; }
         }
     } else {
-        if (dn & IN_UP)   s_menu_sel = (s_menu_sel + MR_N - 1) % MR_N;
-        if (dn & IN_DOWN) s_menu_sel = (s_menu_sel + 1) % MR_N;
-        if (s_menu_sel < MI_N) {
-            if (dn & IN_LEFT)  menu_change(s_menu_sel, -1, hwnd);
-            if (dn & (IN_RIGHT | IN_OK)) menu_change(s_menu_sel, +1, hwnd);
+        const int nrows = menu_visible_rows();
+        if (s_menu_sel >= nrows) s_menu_sel = nrows - 1;
+        if (dn & IN_UP)   s_menu_sel = (s_menu_sel + nrows - 1) % nrows;
+        if (dn & IN_DOWN) s_menu_sel = (s_menu_sel + 1) % nrows;
+        const int item = menu_item_at_row(s_menu_sel);
+        if (item >= 0 && item < MI_N) {
+            if (dn & IN_LEFT)  menu_change(item, -1, hwnd);
+            if (dn & (IN_RIGHT | IN_OK)) menu_change(item, +1, hwnd);
+        } else if (item == MR_CONTROLS) {
+            if (dn & (IN_RIGHT | IN_OK)) { s_controls_page = 1; s_menu_sel = 0; }
         } else if (dn & IN_OK) {
-            if (s_menu_sel == MR_RESUME) { menu_close(); return 0; }
-            if (s_menu_sel == MR_QUIT) { s_menu_confirm = 1; s_menu_csel = 1; }
+            if (item == MR_CTRL_BACK) { s_controls_page = 0; s_menu_sel = MC_FIRST; }
+            else if (item == MR_RESUME) { menu_close(); return 0; }
+            else if (item == MR_QUIT) { s_menu_confirm = 1; s_menu_csel = 1; }
         }
-        if (dn & (IN_BACK | IN_SELECT)) { menu_close(); return 0; }
+        if (dn & IN_BACK) {
+            if (s_controls_page) { s_controls_page = 0; s_menu_sel = MC_FIRST; }
+            else { menu_close(); return 0; }
+        }
+        if (dn & IN_SELECT) { menu_close(); return 0; }
     }
     /* mouse: hover selects, left click = next value / activate, right click = previous value */
     { float vx, vy; static POINT s_last;
       const int lb = fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000), rb = fg && (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
       if (!s_menu_confirm && mouse_virt(hwnd, bbw, bbh, &vx, &vy) && vx >= s_row_x0 && vx <= s_row_x1) {
           POINT pt; GetCursorPos(&pt);
-          for (int r = 0; r < MR_N; r++) if (vy >= s_row_y0[r] && vy <= s_row_y1[r]) {
+          const int nrows = menu_visible_rows();
+          for (int r = 0; r < nrows; r++) if (vy >= s_row_y0[r] && vy <= s_row_y1[r]) {
+              const int item = menu_item_at_row(r);
               if (pt.x != s_last.x || pt.y != s_last.y) s_menu_sel = r;
-              if (lb && !lb_was) { if (r < MI_N) menu_change(r, +1, hwnd);
-                                   else if (r == MR_RESUME) { s_last = pt; lb_was = lb; menu_close(); return 0; }
-                                   else { s_menu_confirm = 1; s_menu_csel = 1; } }
-              if (rb && !rb_was && r < MI_N) menu_change(r, -1, hwnd);
+              if (lb && !lb_was) {
+                  if (item >= 0 && item < MI_N) menu_change(item, +1, hwnd);
+                  else if (item == MR_CONTROLS) { s_controls_page = 1; s_menu_sel = 0; break; }
+                  else if (item == MR_CTRL_BACK) { s_controls_page = 0; s_menu_sel = MC_FIRST; break; }
+                  else if (item == MR_RESUME) { s_last = pt; lb_was = lb; menu_close(); return 0; }
+                  else if (item == MR_QUIT) { s_menu_confirm = 1; s_menu_csel = 1; break; }
+              }
+              if (rb && !rb_was && item >= 0 && item < MI_N) menu_change(item, -1, hwnd);
           }
           s_last = pt;
       } else if (s_menu_confirm && lb && !lb_was) { s_menu_csel ^= 0; }
@@ -761,8 +801,9 @@ static void build_hint(void)
 static void build_menu(void)
 {
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
+    const int nrows = menu_visible_rows();
     /* v243K: rows shrink when the list grows (720-unit virtual height): 40 units / 26 pt up to 11 rows */
-    const float rh = MR_N <= 11 ? 40.0f : (376.0f / (float)MR_N > 30.0f ? 376.0f / (float)MR_N : 30.0f);
+    const float rh = nrows <= 11 ? 40.0f : (376.0f / (float)nrows > 30.0f ? 376.0f / (float)nrows : 30.0f);
     const float cx = s_vw * 0.5f, lsz = rh * 0.65f;
     float c0[4], c1[4], wt[4], gr[4], bl[4];
     if (s_menu_quitonly) {   /* v195: "Quit Game" from the pause menu: only the confirmation */
@@ -779,33 +820,42 @@ static void build_menu(void)
         rect(lx0, ys[i], cx, ys[i] + 2, c0, c1, 1); rect(cx, ys[i], lx1, ys[i] + 2, c1, c0, 1);
     }
     rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, 0.60f, 0.60f, 0.60f, 1); rgba(bl, BLUE[0], BLUE[1], BLUE[2], 1);
-    const char* title = "SETTINGS";
-    text_draw(title, 8, cx - text_width(title, 8, 38.0f) * 0.5f, top + 14.0f, 38.0f, wt);
+    const char* title = s_controls_page ? "CONTROLS" : "SETTINGS";
+    const int tlen = (int)strlen(title);
+    text_draw(title, tlen, cx - text_width(title, tlen, 38.0f) * 0.5f, top + 14.0f, 38.0f, wt);
     const float x0 = cx - 400.0f, x1 = cx + 400.0f;
     s_row_x0 = x0 - 20.0f; s_row_x1 = x1 + 20.0f;
-    float y = top + (MR_N <= 11 ? 72.0f : 62.0f);
-    for (int r = 0; r < MR_N; r++) {
-        if (r == MR_RESUME) y += MR_N <= 11 ? 14.0f : 6.0f;
+    float y = top + (nrows <= 11 ? 72.0f : 62.0f);
+    for (int r = 0; r < nrows; r++) {
+        const int item = menu_item_at_row(r);
+        if (item == MR_RESUME || item == MR_CTRL_BACK) y += nrows <= 11 ? 14.0f : 6.0f;
         const int on = (r == s_menu_sel) && !s_menu_confirm;
         s_row_y0[r] = y - 4.0f; s_row_y1[r] = y + rh - 4.0f;
         if (on) { rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0.0f); rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.22f);
                   rect(x0 - 20.0f, y - 4.0f, cx, y + rh - 6.0f, c0, c1, 1); rect(cx, y - 4.0f, x1 + 20.0f, y + rh - 6.0f, c1, c0, 1);
                   rect(x0 - 20.0f, y + rh - 6.0f, x1 + 20.0f, y + rh - 4.0f, bl, bl, 0); }
         const float* col = on ? wt : gr;
-        if (r < MI_N) {
-            const MItem* m = &s_mi[r];
+        if (item >= 0 && item < MI_N) {
+            const MItem* m = &s_mi[item];
             text_draw(m->label, (int)strlen(m->label), x0, y, lsz, col);
             if (m->restart) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
                               float g2[4]; rgba(g2, 0.45f, 0.45f, 0.45f, 1); text_draw(rs, 9, x0 + lw + 12.0f, y + rh * 0.15f, lsz * 0.7f, g2); }   /* v243K: scales with the row */
             char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", m->name[m->cur], on ? ">" : " ");
             text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), lsz), y, lsz, on ? wt : gr);
+        } else if (item == MR_CONTROLS) {
+            const char* t = "Controls";
+            text_draw(t, (int)strlen(t), x0, y, lsz, col);
+            const char* arr = ">";
+            text_draw(arr, 1, x1 - text_width(arr, 1, lsz), y, lsz, col);
         } else {
-            const char* t = r == MR_RESUME ? "Back" : "Quit Game";
+            const char* t = (item == MR_CTRL_BACK) ? "Back to Settings" : (item == MR_RESUME ? "Back" : "Quit Game");
             text_draw(t, (int)strlen(t), x0, y, lsz, col);
         }
         y += rh;
     }
-    const char* foot = s_menu_confirm ? "" : "Up/Down select    Left/Right or click change    Esc / B close";
+    const char* foot = s_menu_confirm ? "" :
+        (s_controls_page ? "Up/Down select    Left/Right or click change    Esc / B back"
+                         : "Up/Down select    Left/Right or click change    Esc / B close");
     if (*foot) text_draw(foot, (int)strlen(foot), cx - text_width(foot, (int)strlen(foot), 19.0f) * 0.5f, bot - 34.0f, 19.0f, gr);
     if (s_restart_note) { const char* n = "Settings marked (restart) apply the next time the game starts.";
         float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, (int)strlen(n), cx - text_width(n, (int)strlen(n), 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
@@ -830,14 +880,12 @@ confirm:
 }
 /* ---------------- F10 trainer page (rsx_ui_trainer.h) ----------------
  * The title supplies the rows (g_uiov_trainer); this draws them in a left-side panel so the game stays visible, owns
- * the pad while open (uiov_pad_gate) and turns input into change() calls.  While closed it draws the title's short
- * "active cheats" line (hud) at the top centre, except on the pause screen. */
+ * the pad while open (uiov_pad_gate) and turns input into change() calls. */
 #define TR_MAX_ROWS 64
 static int s_tr_sel = -1, s_tr_scroll;
 static unsigned s_tr_prev, s_tr_rep_key;
 static ULONGLONG s_tr_t_open, s_tr_rep_t;
 static float s_tr_y0[TR_MAX_ROWS], s_tr_y1[TR_MAX_ROWS], s_tr_x0, s_tr_x1;   /* last layout, for the mouse */
-static int s_tr_hud_on; static char s_tr_hud[128];
 static int tr_row(const uiov_trainer_api* t, int i, uiov_trainer_row* r)
 {
     memset(r, 0, sizeof *r);
@@ -865,21 +913,20 @@ static void tr_close(void)
     s_tr_open = 0; g_uiov_menu_open = 0; s_tr_close_ms = GetTickCount64(); s_tr_need_clear = 1;
     fprintf(stderr, "[trainer] closed\n");
 }
-/* returns 1 when the page (or the active-cheat line) wants to draw this frame */
+/* returns 1 when the page wants to draw this frame */
 static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh)
 {
     const uiov_trainer_api* t = g_uiov_trainer;
     static int f10_was, lb_was, rb_was;
-    if (!t) { s_tr_hud_on = 0; if (s_tr_open) tr_close(); return 0; }
+    if (!t) { if (s_tr_open) tr_close(); return 0; }
     const int fg = hwnd && GetForegroundWindow() == hwnd;
     const int f10 = fg && (GetAsyncKeyState(VK_F10) & 0x8000);
     const int press = f10 && !f10_was;
     f10_was = f10;
     if (!s_tr_open) {
         if (press && !D.active && !s_menu_open) tr_open();
-        else { s_tr_hud_on = t->hud ? t->hud(s_tr_hud, sizeof s_tr_hud) : 0; return s_tr_hud_on; }
+        else return 0;
     } else if (press) { tr_close(); return 0; }
-    s_tr_hud_on = 0;
     int n = t->count ? t->count() : 0; if (n > TR_MAX_ROWS) n = TR_MAX_ROWS;
     if (s_tr_sel < 0 || s_tr_sel >= n || !tr_selectable(t, s_tr_sel)) { s_tr_sel = -1; tr_move(t, n, +1); }
     /* keys / pad */
@@ -984,16 +1031,6 @@ static void build_trainer(void)
     const char* foot = "Up/Down select   Left/Right change   Enter run   F10/Esc close";
     text_draw(foot, (int)strlen(foot), x0, bot - 32.0f, 15.0f, gr);
 }
-static void tr_hud_build(void)
-{
-    if (!s_tr_hud_on || !s_tr_hud[0]) return;
-    const int len = (int)strlen(s_tr_hud);
-    const float sz = 17.0f, w = text_width(s_tr_hud, len, sz), x0 = (s_vw - w) * 0.5f - 12.0f, y0 = 6.0f;
-    float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.45f); rgba(fg, 0.55f, 1.0f, 0.55f, 0.92f);
-    rect(x0, y0, x0 + w + 24.0f, y0 + 28.0f, bg, bg, 0);
-    text_draw(s_tr_hud, len, x0 + 12.0f, y0 + 14.0f - sz * 0.62f, sz, fg);
-}
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 /* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
 volatile int g_uiov_show_fps = 0;
@@ -1034,7 +1071,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     /* v194: settings menu / pause hint (when no system dialog is up) */
     if (!D.active && font_load()) {
         s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
-        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh);   /* F10 trainer page / active-cheat line */
+        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh);   /* F10 trainer page */
         if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh);
         if (want && gfx_init(dev, rtfmt)) {
             s_last_draw_ms = GetTickCount64();
@@ -1042,7 +1079,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             s_v = s_vbmap[s_vbi]; s_nv = 0;
             if (s_tr_open) build_trainer();
             else if (s_menu_open) build_menu();
-            else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); else tr_hud_build(); }   /* v238 */
+            else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); }   /* v238 */
             fps_build();   /* v212 */
             if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
             return;

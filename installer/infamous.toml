@@ -19,7 +19,9 @@
 
 [game]
 title = "inFamous"
-title_ids = ["BCES00220"]
+# BCES00609 (the Russian-dubbed European release) ships the same executable: its decrypted
+# EBOOT.elf has the sha256 below, and the ui_font.bin built from its infamous1.psarc_s is identical.
+title_ids = ["BCES00220", "BCES00609"]
 # sha256 of the decrypted PS3_GAME/USRDIR/EBOOT.elf the port was built from (European disc).
 eboot_sha256 = ["095d851432f3b55179cd725b46838ffedb3e5eb9f73889e52b6f11f3d3f494fd"]
 # The port's tools (and run.cmd) look for the game at ../<this name>. The installer links the
@@ -223,10 +225,12 @@ configure = ["{cmake}", "-S", "{port}", "-B", "{port}/build-install", "-G", "Nin
              "-DCMAKE_C_COMPILER={cc}", "-DCMAKE_CXX_COMPILER={cxx}",
              "-DCMAKE_BUILD_TYPE=Release",
              "-DPORT_PPU_REGCACHE=ON",
+             "-DPORT_PPU_VR=ALL",
              "-DPORT_PPU_MEMLEAN=ALL",
              # PGO profile written by LLVM 19 (Visual Studio 2022's clang-cl). CMakeLists.txt probes the
              # compiler with it at configure time and builds without PGO if it cannot read the profile.
              "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/infamous.profdata",
+             "-DPORT_LTO=ON",
              "-DPORT_REQUIRE_SDL3=ON",
              "-DPORT_SCRUB_PRIVATE=ON",
              "-DPS3RECOMP_DIR={toolkit}",
@@ -335,7 +339,9 @@ forbid = [
 # `infamous-installer update` and the setup's "Update now": where new versions come from. The repository
 # is the curated github/ working copy (publish-github.cmd pushes it). Only files whose content differs are downloaded.
 [update]
-repo = "whompay/inFAMOUSreborn"
+# Pointed away from upstream whompay/inFAMOUSreborn so fork builds never overwrite local optimizations/fixes.
+# Replace YOUR_GITHUB_USER with your GitHub handle before publishing releases.
+repo = "YOUR_GITHUB_USER/inFAMOUS-Reborn-Enhanced"
 branch = "main"
 # Folder inside the repository that holds this tree ("" = the repository root).
 path = ""

@@ -2089,28 +2089,28 @@ static int taskwait_adapt_active(void)
     if (__builtin_expect(on < 0, 0)) {
         const char* e = getenv("TASKWAIT_ADAPT");
         const char* p = getenv("TASKWAIT_ADAPT_PHASE");
-        on = (e && *e == '1') ? 1 : 0;
+        on = (e && *e == '0') ? 0 : 1;
         phase = (p && *p) ? atoi(p) : -1;
         fprintf(stderr, "[spurs-kern] v228 TASKWAIT_ADAPT %s (pause-only tiers after 256/1024 rescans; A/B parity %d)\n",
                 on ? "ON" : "off", phase);
     }
     return on && (phase < 0 || ((g_ab_phase & 1) == (phase & 1)));
 }
-/* v241A V241A_LEAN (weak-PC CPU budget). The SPURS spin/poll model was tuned on a 28-thread i7-14700F where idle
- * spinning is free; with few logical CPUs the spinners take the cores the main / FIFO / render threads need.
+/* Enhanced fork: V241A_LEAN (weak-PC CPU budget). Keep full SPURS responsiveness on 6C/12T+ & 8C/16T+
+ * gaming CPUs (e.g. Ryzen 7 5800X3D) by lowering the auto threshold to < 12 logical CPUs (4C/8T, 6C/6T).
  * Lean mode (scheduling only -- the same jobs run in the same order, nothing is skipped):
  *   - kernel threads spin at most V241A_LEAN_SPIN_US (default 50) after their last busy pass (was SPURS_SPIN_US 500),
  *   - the audio kernel (inst1) naps after 300 us without work instead of spinning a whole CPU forever,
  *   - no v147 hot-poll lane spinning, no lane-pool join spin, no EventFlagWait pre-spin,
  *   - pure PPU task waits (attributed wids) block on the workload's progress generation after 64 rescans
  *     (the v226 TASKWAIT_EVENT path) instead of spinning.
- * V241A_LEAN unset/"auto": on when the process affinity mask has fewer than V241A_LEAN_CPUS (default 17 since v242A, was 16) logical
+ * V241A_LEAN unset/"auto": on when the process affinity mask has fewer than V241A_LEAN_CPUS (default 12) logical
  * CPUs (re-checked every 2 s, so a mask set after start counts); "0" = never (old behaviour); "1" = always.
  * V241A_LEAN_PHASE=0|1: only in that PS3_AB phase parity (in-run A/B). */
 static int v241a_lean(void)
 {
     extern volatile int g_ab_phase;
-    static int mode = -2, phase = -1, lim = 17;   /* v242A: 16 -> 17 (b947: 16 CPUs +0.4 fps, 1 % low +4.3, CPU -225 %) */ static volatile int s_auto = 0; static volatile unsigned long long s_chk = 0;
+    static int mode = -2, phase = -1, lim = 12;   /* Enhanced fork: 17 -> 12 so 8C/16T (5800X3D) & 6C/12T keep full SPURS */ static volatile int s_auto = 0; static volatile unsigned long long s_chk = 0;
     if (__builtin_expect(mode == -2, 0)) {
         const char* e = getenv("V241A_LEAN"); const char* ph = getenv("V241A_LEAN_PHASE"); const char* c = getenv("V241A_LEAN_CPUS");
         mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : -1;
@@ -3372,6 +3372,16 @@ static void spurs_stall_pre(int sl, u32 wid, u32 line_ea)
         memcpy(s_stl_line[sl][wid], p, 128);   /* v103B: count changes, not runs that saw the same changed line */
     }
 }
+static int spurs_telem_on(void)
+{
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e1 = getenv("PS3_TELEM");
+        const char* e2 = getenv("PS3_VERBOSE");
+        v = (e1 && *e1 == '1') || (e2 && *e2 == '1');
+    }
+    return v;
+}
 /* After the run (all lanes joined): late-pickup log, then snapshot what the run itself left. */
 static void spurs_stall_post(int sl, u32 wid, int busy)
 {
@@ -3390,7 +3400,7 @@ static void spurs_stall_post(int sl, u32 wid, int busy)
                  * nothing was missed. "last change >= the gap" = a published change that no lane acted on. */
                 const long long dl = s_stl_last_us[sl][wid] ? now - s_stl_last_us[sl][wid] : -1;
                 const int real = dl >= (long long)s_gap * 1000;
-                if (s_late_n <= 200 || (s_late_n % 100) == 0 || real)
+                if (spurs_telem_on() ? (s_late_n <= 200 || (s_late_n % 100) == 0 || real) : (real && dl >= 500000))
                     fprintf(stderr, "[STALL] t=%.1fs late pickup: inst %d wid %u found work %.0f ms after its queue line changed (%ld outside changes, last change %.1f ms before the pickup -> %s, PPU wait open %s, #%ld)\n",
                             stl_t(), sl, wid, d / 1000.0, s_stl_chg[sl][wid], dl / 1000.0,
                             real ? "MISSED: the queue line was unchanged that long before a lane saw work" : "picked up right after the latest change, nothing missed",
@@ -3821,14 +3831,17 @@ void ps3_taskwait_begin(void)
         t_tws_t0 = t_tws_last = __rdtsc(); t_tws_idle = 0; t_tws_w = t_tw_wid;
     } else t_tws_t0 = 0;
     if (g_abx & 0x04) {   /* v132: mark the waited workload, wake its parked kernel at once */
-        int w = t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_wait();
+        const int real_wid = t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_wait();
+        int w = real_wid;
         if (w < 0 || w > 16) w = 16;
         /* v133 TASKWAIT_W16_WID=<wid>: waits [TWCUR] cannot attribute (the hidden job poll in func_00287058; play132
          * LANEPROF: w2 BatchJobList is busy during them) are boosted as waits on that workload. */
         { static int s_w16 = -2; if (s_w16 == -2) { const char* e = getenv("TASKWAIT_W16_WID"); s_w16 = (e && *e) ? atoi(e) : -1; }
           if (w == 16 && s_w16 >= 0 && s_w16 < 16) w = s_w16; }
         t_tw_bw = w; InterlockedIncrement(&g_tw_wid_n[w]);
-        t_tw_event_wid = (w < 16 && taskwait_event_active()) ? w : -1;
+        /* Only sleep on WaitOnAddress when the wait was genuinely attributed prior to the TASKWAIT_W16_WID fallback,
+         * preventing 15ms Windows timer timeouts on unattributed polls. */
+        t_tw_event_wid = (real_wid >= 0 && real_wid < 16 && taskwait_event_active()) ? real_wid : -1;
         if (w < 16 && v221a_on() && v221a_env(0)) (void)ps3_spurs_kick_wid(w);   /* v221A: owners of w only */
         else ps3_spurs_kick();
     }
@@ -3914,39 +3927,48 @@ void ps3_taskwait_end(void)
     t_tw_wid = -1;
     if (!s_tw_win0) s_tw_win0 = now;
     else if (now - s_tw_win0 >= 10000000LL) {
+        const int telem = spurs_telem_on();
         double w = (double)(now - s_tw_win0);
-        fprintf(stderr, "[TASKWAIT] 10s: %lld waits, %.0f ms waiting (%.1f%% of wall), mean %.0f us, max %lld us, %lld done < 5 us, %lld spins (ab phase %d abx 0x%02X)\n",
+        if (telem) fprintf(stderr, "[TASKWAIT] 10s: %lld waits, %.0f ms waiting (%.1f%% of wall), mean %.0f us, max %lld us, %lld done < 5 us, %lld spins (ab phase %d abx 0x%02X)\n",
                 s_tw_n, s_tw_us / 1000.0, 100.0 * s_tw_us / w, s_tw_n ? (double)s_tw_us / s_tw_n : 0.0, s_tw_max, s_tw_fast, s_tw_spins, g_ab_mask, g_abx);
-        fprintf(stderr, "[TASKWAIT-EVENT] waits %ld, signalled wakes %ld, 1ms safety timeouts %ld (TASKWAIT_EVENT_PHASE A/B supported)\n",
-                InterlockedExchange(&s_tw_event_waits, 0), InterlockedExchange(&s_tw_event_wakes, 0),
-                InterlockedExchange(&s_tw_event_timeouts, 0));
-        fprintf(stderr, "[TASKWAIT-ADAPT] long waits %lld, tiered rescans %lld, extra pauses %lld (TASKWAIT_ADAPT_PHASE A/B supported)\n",
-                InterlockedExchange64(&s_tw_adapt_waits, 0), InterlockedExchange64(&s_tw_adapt_scans, 0),
-                InterlockedExchange64(&s_tw_adapt_pauses, 0));
+        const long ew_waits = InterlockedExchange(&s_tw_event_waits, 0);
+        const long ew_wakes = InterlockedExchange(&s_tw_event_wakes, 0);
+        const long ew_to = InterlockedExchange(&s_tw_event_timeouts, 0);
+        if (telem) fprintf(stderr, "[TASKWAIT-EVENT] waits %ld, signalled wakes %ld, 1ms safety timeouts %ld (TASKWAIT_EVENT_PHASE A/B supported)\n",
+                ew_waits, ew_wakes, ew_to);
+        const long long ad_waits = InterlockedExchange64(&s_tw_adapt_waits, 0);
+        const long long ad_scans = InterlockedExchange64(&s_tw_adapt_scans, 0);
+        const long long ad_pauses = InterlockedExchange64(&s_tw_adapt_pauses, 0);
+        if (telem) fprintf(stderr, "[TASKWAIT-ADAPT] long waits %lld, tiered rescans %lld, extra pauses %lld (TASKWAIT_ADAPT_PHASE A/B supported)\n",
+                ad_waits, ad_scans, ad_pauses);
         {   /* v97f [TWCUR]: the same 10 s window split by waited workload (w16 = no match) */
             char b[1024]; int p = snprintf(b, sizeof b, "[TWCUR] 10s waits by workload:");
             for (int w = 0; w <= 16; w++) {
-                if (s_tww_n[w] && p < (int)sizeof b - 80)
+                if (telem && s_tww_n[w] && p < (int)sizeof b - 80)
                     p += snprintf(b + p, sizeof b - p, " | w%d %lld waits %.0f ms (%lld >= 100us, max %.1f ms)", w, s_tww_n[w],
                                   s_tww_us[w] / 1000.0, s_tww_long[w], s_tww_max[w] / 1000.0);
                 s_tww_n[w] = s_tww_us[w] = s_tww_long[w] = s_tww_max[w] = 0;
             }
-            if (p > 40) fprintf(stderr, "%s (ab %d)\n", b, g_ab_mask);
+            if (telem && p > 40) fprintf(stderr, "%s (ab %d)\n", b, g_ab_mask);
             {   /* v241A [TWSPLIT] */
-                char c[768]; int q = snprintf(c, sizeof c, "[TWSPLIT] 10s idle re-polling share of each wait (rest = PPU work in the wait loop):");
-                for (int k = 0; k <= 16; k++) if (s_tws_tot[k] && q < (int)sizeof c - 48)
-                    q += snprintf(c + q, sizeof c - q, " w%d %.0f%% of %.0f ms", k, 100.0 * (double)s_tws_idle[k] / (double)s_tws_tot[k],
-                                  s_tws_lim ? (double)s_tws_tot[k] / ((double)s_tws_lim / 6.0) / 1000.0 : 0.0);
-                if (q > 90) fprintf(stderr, "%s\n", c);
+                if (telem) {
+                    char c[768]; int q = snprintf(c, sizeof c, "[TWSPLIT] 10s idle re-polling share of each wait (rest = PPU work in the wait loop):");
+                    for (int k = 0; k <= 16; k++) if (s_tws_tot[k] && q < (int)sizeof c - 48)
+                        q += snprintf(c + q, sizeof c - q, " w%d %.0f%% of %.0f ms", k, 100.0 * (double)s_tws_idle[k] / (double)s_tws_tot[k],
+                                      s_tws_lim ? (double)s_tws_tot[k] / ((double)s_tws_lim / 6.0) / 1000.0 : 0.0);
+                    if (q > 90) fprintf(stderr, "%s\n", c);
+                }
                 memset(s_tws_idle, 0, sizeof s_tws_idle); memset(s_tws_tot, 0, sizeof s_tws_tot);
-                for (int k = 0; k <= 16; k++) {
-                    long long tn = 0; for (int b = 0; b < 9; b++) tn += s_tws_hn[k][b];
-                    if (tn < 100) continue;
-                    char h[512]; int r = snprintf(h, sizeof h, "[TWGAP] w%d rescan gaps (count / ms):", k);
-                    static const char* const bl[9] = { "<2", "<4", "<8", "<16", "<32", "<64", "<128", "<256", ">=256" };
-                    for (int b = 0; b < 9; b++) r += snprintf(h + r, sizeof h - r, " %sus %lld/%.0f", bl[b], s_tws_hn[k][b],
-                                                              s_tws_lim ? (double)s_tws_ht[k][b] / ((double)s_tws_lim / 6.0) / 1000.0 : 0.0);
-                    fprintf(stderr, "%s\n", h);
+                if (telem) {
+                    for (int k = 0; k <= 16; k++) {
+                        long long tn = 0; for (int b = 0; b < 9; b++) tn += s_tws_hn[k][b];
+                        if (tn < 100) continue;
+                        char h[512]; int r = snprintf(h, sizeof h, "[TWGAP] w%d rescan gaps (count / ms):", k);
+                        static const char* const bl[9] = { "<2", "<4", "<8", "<16", "<32", "<64", "<128", "<256", ">=256" };
+                        for (int b = 0; b < 9; b++) r += snprintf(h + r, sizeof h - r, " %sus %lld/%.0f", bl[b], s_tws_hn[k][b],
+                                                                  s_tws_lim ? (double)s_tws_ht[k][b] / ((double)s_tws_lim / 6.0) / 1000.0 : 0.0);
+                        fprintf(stderr, "%s\n", h);
+                    }
                 }
                 memset(s_tws_hn, 0, sizeof s_tws_hn); memset(s_tws_ht, 0, sizeof s_tws_ht);
             }
@@ -3960,14 +3982,15 @@ void ps3_taskwait_end(void)
                 p += snprintf(b + p, sizeof b - p, "[TWTHR] host tid %ld (guest tid %lld): %.0f ms waiting:", s_twt[t].tid, s_twt[t].gtid, tot / 1000.0);
                 for (int k = 0; k <= 16; k++) {
                     const long long u = InterlockedExchange64(&s_twt[t].us[k], 0); const long c = InterlockedExchange(&s_twt[t].n[k], 0);
-                    if (c && p < (int)sizeof b - 48) p += snprintf(b + p, sizeof b - p, " w%d %.0f ms/%ld", k, u / 1000.0, c);
+                    if (telem && c && p < (int)sizeof b - 48) p += snprintf(b + p, sizeof b - p, " w%d %.0f ms/%ld", k, u / 1000.0, c);
                 }
-                fprintf(stderr, "%s (abx 0x%X)\n", b, (unsigned)g_abx);
+                if (telem) fprintf(stderr, "%s (abx 0x%X)\n", b, (unsigned)g_abx);
             }
             char r[512]; int q = snprintf(r, sizeof r, "[KICK221] 10s: targeted kicks %ld (woke %ld, %ld fell back to wake-all) | ReadyCountStore per wid:",
                                           InterlockedExchange(&s_kt_calls, 0), InterlockedExchange(&s_kt_woke, 0), InterlockedExchange(&s_kt_fallback, 0));
-            for (int k = 0; k < 16; k++) { const long c = InterlockedExchange(&s_rcs_n[k], 0); if (c && q < (int)sizeof r - 24) q += snprintf(r + q, sizeof r - q, " w%d %ld", k, c); }
-            fprintf(stderr, "%s (woke %ld) (abx 0x%X)\n", r, InterlockedExchange(&s_rcs_woke, 0), (unsigned)g_abx);
+            for (int k = 0; k < 16; k++) { const long c = InterlockedExchange(&s_rcs_n[k], 0); if (telem && c && q < (int)sizeof r - 24) q += snprintf(r + q, sizeof r - q, " w%d %ld", k, c); }
+            const long rcs_woke = InterlockedExchange(&s_rcs_woke, 0);
+            if (telem) fprintf(stderr, "%s (woke %ld) (abx 0x%X)\n", r, rcs_woke, (unsigned)g_abx);
         }
         s_tw_n = s_tw_us = s_tw_max = s_tw_fast = s_tw_spins = 0; s_tw_win0 = now;
     }
@@ -4154,8 +4177,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (!t_kr) t_kr = now.QuadPart;
                 else if (now.QuadPart - t_kr >= s_freq * 10) {
                     long w = InterlockedExchange(&s_kick_woke, 0), c = InterlockedExchange(&s_kick_calls, 0);
-                    fprintf(stderr, "[SPURS-KICK] 10s: %ld polls woke %ld parked kernel threads (%ld threads registered, ab phase %d)\n",
-                            c, w, s_kick_n, g_ab_mask);
+                    if (spurs_telem_on())
+                        fprintf(stderr, "[SPURS-KICK] 10s: %ld polls woke %ld parked kernel threads (%ld threads registered, ab phase %d)\n",
+                                c, w, s_kick_n, g_ab_mask);
                     t_kr = now.QuadPart;
                 }
             }

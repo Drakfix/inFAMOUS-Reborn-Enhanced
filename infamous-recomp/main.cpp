@@ -175,8 +175,93 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 }
 
 extern "C" volatile int g_fifo_where;   /* v207 [REFPOLL] FIFO-thread state at dry fence polls (cellGcmSys.c) */
+/* Opt-in Hor+ ultrawide camera aspect (INFAMOUS_ASPECT=<ratio>, e.g. 2.388889 for 3440x1440).
+ * Watches the camera struct guest range (default 0x49C00000..0x49D00000, or INFAMOUS_ASPECT_RANGE=lo:hi)
+ * with VirtualQuery commit guards so uncommitted pages are never touched. */
+static void apply_ultrawide_aspect(void)
+{
+    static int s_asp = -1;
+    static uint32_t s_wide_h = 0, s_wide_b = 0, s_inv_h = 0, s_inv_b = 0;
+    static unsigned long long s_lo = 0x49C00000ull, s_hi = 0x49D00000ull;
+    static uint32_t s_hot[512];
+    static int s_nhot = 0;
+    static unsigned s_tick = 0;
+    if (s_asp < 0) {
+        const char* e = getenv("INFAMOUS_ASPECT");
+        double d = e ? atof(e) : 0.0;
+        const double diff = d - (16.0 / 9.0);
+        s_asp = (d > 1.0 && d < 5.0 && (diff > 0.005 || diff < -0.005)) ? 1 : 0;
+        if (s_asp) {
+            float w = (float)d, inv = (float)(1.0 / d);
+            uint32_t wb = 0, ib = 0;
+            memcpy(&wb, &w, 4); memcpy(&ib, &inv, 4);
+            s_wide_h = wb; s_inv_h = ib;
+            s_wide_b = ((wb & 0xFFu) << 24) | ((wb & 0xFF00u) << 8) |
+                       ((wb >> 8) & 0xFF00u) | (wb >> 24);
+            s_inv_b  = ((ib & 0xFFu) << 24) | ((ib & 0xFF00u) << 8) |
+                       ((ib >> 8) & 0xFF00u) | (ib >> 24);
+            const char* rg = getenv("INFAMOUS_ASPECT_RANGE");
+            if (rg && sscanf(rg, "%llx:%llx", &s_lo, &s_hi) != 2) {
+                s_lo = 0x49C00000ull; s_hi = 0x49D00000ull;
+            }
+            if (s_hi > 0xE0000000ull) s_hi = 0xE0000000ull;
+            fprintf(stderr, "[aspect] Hor+ camera %.5f (range 0x%llX..0x%llX, INFAMOUS_ASPECT)\n", d, s_lo, s_hi);
+        }
+    }
+    if (!s_asp || !vm_base || s_hi <= s_lo) return;
+    for (int k = 0; k < s_nhot; k++) {
+        const uint32_t ga = s_hot[k];
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(vm_base + ga, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) ||
+            !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+            continue;
+#endif
+        uint32_t* p = (uint32_t*)(vm_base + ga);
+        uint32_t v = *p, nv = v;
+        if      (v == 0x3FE38E39u) nv = s_wide_h;
+        else if (v == 0x398EE33Fu) nv = s_wide_b;
+        else if (v == 0x3F100000u) nv = s_inv_h;
+        else if (v == 0x0000103Fu) nv = s_inv_b;
+        if (nv != v) *p = nv;
+    }
+    if ((s_tick++ % 30u) != 0u && s_nhot > 0) return;
+    unsigned long long cur = s_lo;
+    while (cur + 4 <= s_hi) {
+        unsigned long long seg_end = s_hi;
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(vm_base + cur, &mbi, sizeof(mbi)) || mbi.RegionSize == 0) break;
+        const unsigned long long r_end = (unsigned long long)((const uint8_t*)mbi.BaseAddress - vm_base) + mbi.RegionSize;
+        if (r_end < seg_end) seg_end = r_end;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) ||
+            !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
+            cur = (seg_end > cur) ? seg_end : (cur + 4096ull);
+            continue;
+        }
+#endif
+        for (unsigned long long a = cur; a + 4 <= seg_end; a += 4) {
+            uint32_t* p = (uint32_t*)(vm_base + a);
+            uint32_t v = *p, nv = v;
+            if      (v == 0x3FE38E39u) nv = s_wide_h;
+            else if (v == 0x398EE33Fu) nv = s_wide_b;
+            else if (v == 0x3F100000u) nv = s_inv_h;
+            else if (v == 0x0000103Fu) nv = s_inv_b;
+            if (nv != v) {
+                *p = nv;
+                if (s_nhot < 512) {
+                    int k = 0; while (k < s_nhot && s_hot[k] != (uint32_t)a) k++;
+                    if (k == s_nhot) s_hot[s_nhot++] = (uint32_t)a;
+                }
+            }
+        }
+        cur = (seg_end > cur) ? seg_end : (cur + 4096ull);
+    }
+}
 static void present_guest_frame(void)
 {
+    apply_ultrawide_aspect();
     const int fw0 = g_fifo_where; g_fifo_where = 3;
     rsx_backend_present();
     g_fifo_where = fw0;
@@ -218,8 +303,11 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (s_flat < 0) { const char* e = getenv("RSX_IDLE_SLEEP"); s_flat = (e && *e == '1') ? 1 : 0; }
     for (;;) {
 #ifdef _WIN32
-        /* v198 ABX 0x20000: FIFO thread at HIGHEST (in-run A/B; it publishes the fence the main thread waits on) */
-        { static int s_prio = -1; const int want = (g_abx & 0x20000) ? 1 : 0;
+        /* Enhanced fork: keep the RSX FIFO thread at HIGHEST when PS3_FAST_HOST is set (FIFO_HIGHEST=0 disables)
+         * because the main PPU thread spins dry waiting on FIFO fences. */
+        { static int s_prio = -1, s_fifo_hi = -1;
+          if (s_fifo_hi < 0) { const char* e = getenv("FIFO_HIGHEST"); s_fifo_hi = (e && *e == '0') ? 0 : (getenv("PS3_FAST_HOST") ? 1 : 0); }
+          const int want = s_fifo_hi || ((g_abx & 0x20000) != 0);
           if (want != s_prio) { s_prio = want;
               SetThreadPriority(GetCurrentThread(), want ? THREAD_PRIORITY_HIGHEST
                                                          : (getenv("PS3_FAST_HOST") ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL)); } }
@@ -575,9 +663,9 @@ static void load_settings_ini(void)
 {
     FILE* f = fopen("settings.ini", "r");
     if (!f) return;
-    static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
-                                  "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
-                                  "UPSCALER", "FSR_FG", "PS3_LANG" };   /* v243K menu rows (were silently dropped) */
+    static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "PRESENT_TEARING", "UI_FPS_CAP", "KBM_GLYPHS",
+                                  "PAD_MOUSE_SPEED", "PAD_RUN_DEFAULT", "RES_SCALE", "SHADOWS", "TEX_ANISO",
+                                  "TEX_MIPS", "UPSCALER", "FSR_FG", "INFAMOUS_ASPECT", "PS3_LANG" };   /* v243K + Enhanced fork keys */
     char line[256]; int n = 0;
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;

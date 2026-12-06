@@ -1,11 +1,10 @@
-# inFamous PC
+# inFAMOUS Reborn Enhanced
 
-> **Official repo: [github.com/whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn).**
-> Only download the Setup from the [Releases page](https://github.com/whompay/inFAMOUSreborn/releases) here.
-> Forks are not supported, and bugs from forks won't be fixed.
+> **Community Optimization & Bugfix Fork of [whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn).**
+> Includes CPU/SPURS scheduling fixes (for 6C/12T–8C/16T CPUs such as Ryzen 7 5800X3D), an `O(1)` D3D12 texture cache, ThinLTO + VMX SIMD register caching, QPC 1 ms audio timing + WASAPI format conversion, D3D12 cubemap alignment fixes (PR #100), Wine/Proton shadow PCF shader fixes, Hor+ ultrawide support (`INFAMOUS_ASPECT`), VRR/tearing support (`PRESENT_TEARING`), and KBM/UI QoL improvements.
 
 An unofficial native Windows port of **inFamous** (PlayStation 3, 2009, European
-release `BCES00220`). The game's PowerPC (PPU) and SPU code is statically
+releases `BCES00220` and `BCES00609`). The game's PowerPC (PPU) and SPU code is statically
 recompiled to x86-64 C/C++ with [ps3recomp](https://github.com/sp00nznet/ps3recomp),
 so it runs as a normal Windows program rather than under an emulator.
 
@@ -35,7 +34,7 @@ Setup need one run of the new Setup on the same folder first.
 
 ## Requirements
 
-- Your own inFamous disc dump, European release (`BCES00220`).
+- Your own inFamous disc dump, European release (`BCES00220` or `BCES00609`).
 - Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
 - A CPU with SSE4.1 (2008 or newer). On CPUs without AVX2 (Intel before 2013, Pentium/Celeron
   without AVX, AMD before 2015) Setup builds a slower compatibility version automatically.
@@ -72,6 +71,12 @@ Run **inFamous** (the shortcut Setup made). It opens a small options window firs
 (vsync, frame cap, resolution, language and more, saved to `settings.ini`);
 **Play** starts the game. The same settings are in the game's pause menu under
 **Settings**. Controllers work as on the console, and keyboard and mouse are supported.
+Under **Controls** in the launcher and **Settings > Controls** in the game, **Default Movement**
+selects Walk (hold Shift to run) or Run (hold Shift to walk). Restart the game after changing it.
+
+**Ultrawide & VRR:** Set `INFAMOUS_ASPECT=<ratio>` (e.g., `2.388889` for 3440x1440) in `settings.ini`
+or environment for Hor+ 3D camera scaling, and `PRESENT_TEARING=1` (enabled by default when VSync is off)
+for variable refresh rate / tear-enabled low-latency presentation.
 
 The distance blur that hides pop-in is upsampled smoothly instead of showing blocks at high resolution
 (`DEPTH_BLUR_SMOOTH=0` for the original). In blackout areas the game starts it about four times closer;

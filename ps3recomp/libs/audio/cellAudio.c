@@ -1205,6 +1205,17 @@ static void audio_feed_device(int primed)
     }
 }
 
+static int audio_telem_enabled(void)
+{
+    static int s_aud_telem = -1;
+    if (s_aud_telem < 0) {
+        const char* e1 = getenv("PS3_TELEM");
+        const char* e2 = getenv("PS3_VERBOSE");
+        s_aud_telem = (e1 && *e1 == '1') || (e2 && *e2 == '1');
+    }
+    return s_aud_telem;
+}
+
 static void audio_mix_loop_paced(void)
 {
     const uint64_t blk_ns = (uint64_t)CELL_AUDIO_BLOCK_SAMPLES * 1000000000ull / CELL_AUDIO_SAMPLE_RATE;
@@ -1330,18 +1341,20 @@ static void audio_mix_loop_paced(void)
 
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
           if (on && now - stat_t0 >= 5000000000ull) {
-              double sec = (double)(now - stat_t0) / 1e9;
-              extern volatile int g_abx;   /* v132 */
-              fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
-                      "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
-                      "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)\n",
-                      n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
-                      s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
-                      s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
-              if (audio_stretch_on())
-                  fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
-                          s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
-                          s_st_steps ? s_st_rsum / (double)s_st_steps : 1.0, s_st_rmax);
+              if (audio_telem_enabled() || s_n_pads > 0 || n_skips > 0 || s_n_late_gaps > 0) {
+                  double sec = (double)(now - stat_t0) / 1e9;
+                  extern volatile int g_abx;   /* v132 */
+                  fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
+                          "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
+                          "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)\n",
+                          n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
+                          s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
+                          s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
+                  if (audio_stretch_on())
+                      fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
+                              s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
+                              s_st_steps ? s_st_rsum / (double)s_st_steps : 1.0, s_st_rmax);
+              }
               s_st_steps = s_st_sx_steps = s_st_added = 0; s_st_rsum = 0; s_st_rmax = 0;
               n_blocks = n_silent = n_skips = 0; s_n_pads = s_n_drops = 0; stat_t0 = now;
               s_n_late_waits = s_late_wait_us = s_n_late_gaps = 0; s_n_plc_conceal = s_n_plc_fadein = 0; s_n_stall = s_n_stall_giveup = 0; n_eager = 0;
@@ -1410,13 +1423,15 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
               if (!nz) z++; }
             if (now - t0 >= 5000) {
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u%c",
-                        n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
-                #if AUDIO_BACKEND_WASAPI
-                        (unsigned)s_wasapi_buf_frames, 10);
+                if (audio_telem_enabled() || (g_audio_dropped - d0) > 0) {
+                    fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u%c",
+                            n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
+                    #if AUDIO_BACKEND_WASAPI
+                            (unsigned)s_wasapi_buf_frames, 10);
 #else
-                        0u, 10);
+                            0u, 10);
 #endif
+                }
                 n = z = 0; d0 = g_audio_dropped; t0 = now; } } }
 
         /* Notify event queues */

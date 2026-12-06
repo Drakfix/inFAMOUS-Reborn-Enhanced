@@ -547,10 +547,10 @@ if(SPU_SOURCES)
                 set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};${_c_no_tlsg}")
             endforeach()
         endif()
-        # v177: the lifted WWS job modules (post-processed by ps3recomp/tools/spu_ibfast.py) build with -w --
-        # clang-cl's -Wall is -Weverything and the generated code's warnings were ~800 MB of build_rc.log.
+        # v177 + Enhanced fork: all lifted SPU sources build with -w (keep warnings on spu_dispatch_mt.c) --
+        # clang-cl's -Wall is -Weverything and generated SPU C files otherwise emit >400 MB of warning text.
         foreach(_f IN LISTS SPU_SOURCES)
-            if(_f MATCHES "/jobmod_[^/]+/spu_recomp_rc\\.c$")
+            if(NOT _f MATCHES "spu_dispatch_mt\\.c$")
                 get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
                 set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};-w")
             endif()

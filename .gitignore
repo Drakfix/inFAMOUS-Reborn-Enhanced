@@ -64,3 +64,4 @@ installer/launch.txt
 installer/launcher-features.txt
 installer/infamous-installer.exe
 infamous-recomp/*.hlsl
+*.bak.ini

@@ -1617,14 +1617,22 @@ void cellGcm_ref_on_poll(void)
     }
     if (!st_t0) st_t0 = now.QuadPart;
     else if (now.QuadPart - st_t0 >= s_freq.QuadPart * 10) {
-        fprintf(stderr, "[REFPOLL] 10s: %llu ref polls, %.1f%% with a drained fence queued (mean depth %.2f), %.1f%% dry (FIFO behind); gap %lld us (ab mask %d)%c",
-                st_polls, st_polls ? 100.0 * st_queued / st_polls : 0.0, st_queued ? (double)st_depth / st_queued : 0.0,
-                st_polls ? 100.0 * st_dry / st_polls : 0.0, (long long)(min_gap * 1000000 / s_freq.QuadPart), g_ab_mask, 10);
-        { unsigned long long t = 0; for (int k = 0; k < 8; k++) t += s_dry_where[k]; if (!t) t = 1;
-          fprintf(stderr, "[REFPOLL] v207 dry polls by FIFO-thread state: walking %.1f%% | render-thread wait %.1f%% | present %.1f%% | idle %.1f%% | pump %.1f%% | other %.1f%%%c",
-                  100.0 * s_dry_where[2] / t, 100.0 * s_dry_where[5] / t, 100.0 * s_dry_where[3] / t, 100.0 * s_dry_where[1] / t,
-                  100.0 * s_dry_where[4] / t, 100.0 * s_dry_where[0] / t, 10);
-          for (int k = 0; k < 8; k++) s_dry_where[k] = 0; }
+        static int s_rp_telem = -1;
+        if (s_rp_telem < 0) {
+            const char* e1 = getenv("PS3_TELEM");
+            const char* e2 = getenv("PS3_VERBOSE");
+            s_rp_telem = (e1 && *e1 == '1') || (e2 && *e2 == '1');
+        }
+        if (s_rp_telem) {
+            fprintf(stderr, "[REFPOLL] 10s: %llu ref polls, %.1f%% with a drained fence queued (mean depth %.2f), %.1f%% dry (FIFO behind); gap %lld us (ab mask %d)%c",
+                    st_polls, st_polls ? 100.0 * st_queued / st_polls : 0.0, st_queued ? (double)st_depth / st_queued : 0.0,
+                    st_polls ? 100.0 * st_dry / st_polls : 0.0, (long long)(min_gap * 1000000 / s_freq.QuadPart), g_ab_mask, 10);
+            unsigned long long t = 0; for (int k = 0; k < 8; k++) t += s_dry_where[k]; if (!t) t = 1;
+            fprintf(stderr, "[REFPOLL] v207 dry polls by FIFO-thread state: walking %.1f%% | render-thread wait %.1f%% | present %.1f%% | idle %.1f%% | pump %.1f%% | other %.1f%%%c",
+                    100.0 * s_dry_where[2] / t, 100.0 * s_dry_where[5] / t, 100.0 * s_dry_where[3] / t, 100.0 * s_dry_where[1] / t,
+                    100.0 * s_dry_where[4] / t, 100.0 * s_dry_where[0] / t, 10);
+        }
+        for (int k = 0; k < 8; k++) s_dry_where[k] = 0;
         st_polls = st_queued = st_dry = st_depth = 0; st_t0 = now.QuadPart;
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);

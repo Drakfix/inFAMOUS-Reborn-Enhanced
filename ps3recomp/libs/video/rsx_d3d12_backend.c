@@ -1534,7 +1534,7 @@ static int init_d3d12(u32 width, u32 height)
           BOOL t = FALSE;
           if (SUCCEEDED(f5->lpVtbl->CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING, &t, sizeof t)) && t) s_tearing_ok = 1;
           f5->lpVtbl->Release(f5); }
-      { const char* e = getenv("PRESENT_TEARING"); if (!(e && *e == '1')) s_tearing_ok = 0; }   /* v209b: opt-in (VSync Off keeps the old no-tear present) */
+      { const char* e = getenv("PRESENT_TEARING"); if (e && *e == '0') s_tearing_ok = 0; }   /* Enhanced fork: VRR / tearing enabled by default when VSync is off (PRESENT_TEARING=0 disables) */
       if (s_tearing_ok) sc_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
       fprintf(stderr, "[D3D12] v209 tearing / variable refresh present: %s%c", s_tearing_ok ? "supported" : "off", 10); }
 
@@ -4239,7 +4239,7 @@ static const char s_shadow_fn[] =
     "    float4 du = float4(-o.x, 1.0 / ts.x - o.x, 1.0 / ts.x - o.x, -o.x);\n"
     "    float4 dv = float4(1.0 / ts.y - o.y, 1.0 / ts.y - o.y, -o.y, -o.y);\n"
     "    float4 rp = g.x * du + g.y * dv;\n"
-    "    if (any(abs(rp) > RSX_SHRPMAX) || any(isnan(rp))) rp = (float4)0;\n"
+    "    if (any(abs(rp) > RSX_SHRPMAX) || any(rp != rp)) rp = (float4)0;\n"
     "    float4 z = p.zzzz + rp - RSX_SHBIAS;\n"
     "#else\n"
     "    float zs = max(abs(ddx(p.z)), abs(ddy(p.z)));\n"
@@ -5353,13 +5353,72 @@ static u32 tex_csum_faces(const u8* base, u32 nbytes, u32 face_stride)
  * path only on even/odd A/B phases. TEX_ASSOC_BIT may instead name an ABX bit
  * for a particular benchmark; it defaults to zero because the title's current
  * 31-bit ABX namespace has no genuinely unused bit. */
+/* Enhanced fork: exact O(1) intrusive hash table over all VP_TEX_SLOTS
+ * entries when TEX_ASSOC=1 (default), eliminating 4096-slot full linear scans
+ * on bucket collisions while keeping TEX_ASSOC=0 as the legacy fallback. */
 #define TEX_ASSOC_SETS 8192u
 #define TEX_ASSOC_WAYS 4
 static int s_tex_assoc[TEX_ASSOC_SETS][TEX_ASSOC_WAYS];
+static int s_tex_hhead[TEX_ASSOC_SETS];
+static int s_tex_hnext[VP_TEX_SLOTS];
+static int s_tex_hbucket[VP_TEX_SLOTS];
+static int s_tex_hinit = 0;
 static int s_tex_assoc_cfg = -1;
 static int s_tex_assoc_phase = -1;
 static u32 s_tex_assoc_bit = 0;
 static u64 s_tex_assoc_first = 0, s_tex_assoc_extra = 0, s_tex_assoc_scan = 0;
+
+static void tex_hash_reset(void)
+{
+    for (u32 i = 0; i < TEX_ASSOC_SETS; i++) s_tex_hhead[i] = -1;
+    for (int i = 0; i < VP_TEX_SLOTS; i++) { s_tex_hnext[i] = -1; s_tex_hbucket[i] = -1; }
+    s_tex_hinit = 1;
+}
+static inline u32 tex_slot_hash(u32 key, u32 w, u32 h, u32 fmt, int cube, u32 fs)
+{
+    u32 x = key ^ (key >> 12) ^ (key >> 7);
+    x = (x ^ (w * 0x9E3779B1u)) * 0x85EBCA6Bu;
+    x = (x ^ (h * 0xC2B2AE35u) ^ (fmt * 0x27D4EB2Fu)) * 0x165667B1u;
+    x ^= (u32)cube * 0x9E37u + fs;
+    x ^= x >> 16;
+    return x & (TEX_ASSOC_SETS - 1u);
+}
+static void tex_hash_unlink(int slot)
+{
+    if (!s_tex_hinit) tex_hash_reset();
+    if (slot < 0 || slot >= VP_TEX_SLOTS) return;
+    int b = s_tex_hbucket[slot];
+    if (b < 0) return;
+    int* pp = &s_tex_hhead[b];
+    while (*pp >= 0) {
+        if (*pp == slot) { *pp = s_tex_hnext[slot]; break; }
+        pp = &s_tex_hnext[*pp];
+    }
+    s_tex_hnext[slot] = -1;
+    s_tex_hbucket[slot] = -1;
+}
+static void tex_hash_link(int slot, u32 b)
+{
+    if (!s_tex_hinit) tex_hash_reset();
+    if (slot < 0 || slot >= VP_TEX_SLOTS) return;
+    b &= (TEX_ASSOC_SETS - 1u);
+    if (s_tex_hbucket[slot] == (int)b) return;
+    if (s_tex_hbucket[slot] >= 0) tex_hash_unlink(slot);
+    s_tex_hnext[slot] = s_tex_hhead[b];
+    s_tex_hhead[b] = slot;
+    s_tex_hbucket[slot] = (int)b;
+}
+static inline int tex_hash_find(u32 b, u32 key, u32 w, u32 h, u32 fmt, int cube, u32 fs)
+{
+    if (__builtin_expect(!s_tex_hinit, 0)) tex_hash_reset();
+    for (int i = s_tex_hhead[b & (TEX_ASSOC_SETS - 1u)]; i >= 0; i = s_tex_hnext[i]) {
+        const VPTexSlot* c = &s_d3d.vp_tex[i];
+        if (c->res && c->key == key && c->w == w && c->h == h && c->fmt == fmt &&
+            c->cube == cube && c->face_stride == fs)
+            return i;
+    }
+    return -1;
+}
 
 static int tex_assoc_on(void)
 {
@@ -5857,14 +5916,19 @@ static u32 tcs_scan_publish(const D3D12DrawRecord* draws, u32 count, u32 g, u32 
             const int cube = dr->tex[u].cube && (cube_mask & (1u << u));
             const u32 fs = cube ? rsx_texture_cube_face_stride(fmt, w, h, dr->tex[u].mips, 0) : 0;
             const u32 key = dr->tex[u].off;
-            u32 hh = (key * 2654435761u) ^ (w * 40503u) ^ (h * 2246822519u) ^ (fmt * 3266489917u) ^ (u32)cube ^ fs;
-            hh = (hh ^ (hh >> 15)) & 8191u;
             int slot = -1;
-            for (int way = 0; way < nway; way++) {
-                const int i = s_tex_assoc[hh][way] - 1;
-                if (i < 0 || i >= VP_TEX_SLOTS) continue;
-                const VPTexSlot* c = &s_d3d.vp_tex[i];
-                if (c->res && c->key == key && c->w == w && c->h == h && c->fmt == fmt && c->cube == cube && c->face_stride == fs) { slot = i; break; }
+            if (assoc) {
+                const u32 hh = tex_slot_hash(key, w, h, fmt, cube, fs);
+                slot = tex_hash_find(hh, key, w, h, fmt, cube, fs);
+            } else {
+                u32 hh = (key * 2654435761u) ^ (w * 40503u) ^ (h * 2246822519u) ^ (fmt * 3266489917u) ^ (u32)cube ^ fs;
+                hh = (hh ^ (hh >> 15)) & 8191u;
+                for (int way = 0; way < nway; way++) {
+                    const int i = s_tex_assoc[hh][way] - 1;
+                    if (i < 0 || i >= VP_TEX_SLOTS) continue;
+                    const VPTexSlot* c = &s_d3d.vp_tex[i];
+                    if (c->res && c->key == key && c->w == w && c->h == h && c->fmt == fmt && c->cube == cube && c->face_stride == fs) { slot = i; break; }
+                }
             }
             if (slot < 0 || s_pcs_q[slot] == stamp || n >= TEXCS_MAXJ) continue;
             s_pcs_q[slot] = stamp;
@@ -5997,41 +6061,48 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * here was a GCC/Clang extension MSVC rejects.) */
     #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
     int slot = -1, freeslot = -1;
-    /* Hashed hints: v227A keeps four recent candidates per bucket.  A candidate
-     * is only a hint; the full identity comparison below remains authoritative. */
-    u32 hh = (key_off * 2654435761u) ^ (w * 40503u) ^ (h * 2246822519u) ^ (fmt * 3266489917u) ^ (u32)cube ^ face_stride;
-    hh = (hh ^ (hh >> 15)) & 8191u;
     const int assoc = tex_assoc_on();
+    u32 hh = assoc ? tex_slot_hash(key_off, w, h, fmt, cube, face_stride)
+                   : (((key_off * 2654435761u) ^ (w * 40503u) ^ (h * 2246822519u) ^ (fmt * 3266489917u) ^ (u32)cube ^ face_stride)
+                      & 8191u);
+    if (!assoc) hh = (hh ^ (hh >> 15)) & 8191u;
     int hint = -1;
-    const int nway = assoc ? TEX_ASSOC_WAYS : 1;
-    for (int way = 0; way < nway; way++) {
-        const int i = s_tex_assoc[hh][way] - 1;
-        if (i < 0 || i >= VP_TEX_SLOTS) continue;
-        const VPTexSlot* c = &s_d3d.vp_tex[i];
-        if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt &&
-            c->cube == cube && c->face_stride == face_stride) {
-            hint = i;
-            if (way == 0) s_tex_assoc_first++; else s_tex_assoc_extra++;
-            break;
+    if (assoc) {
+        hint = tex_hash_find(hh, key_off, w, h, fmt, cube, face_stride);
+        if (hint >= 0) s_tex_assoc_first++;
+        else s_tex_assoc_scan++;
+    } else {
+        for (int way = 0; way < 1; way++) {
+            const int i = s_tex_assoc[hh][way] - 1;
+            if (i < 0 || i >= VP_TEX_SLOTS) continue;
+            const VPTexSlot* c = &s_d3d.vp_tex[i];
+            if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt &&
+                c->cube == cube && c->face_stride == face_stride) {
+                hint = i;
+                s_tex_assoc_first++;
+                break;
+            }
         }
+        if (hint < 0) s_tex_assoc_scan++;
     }
-    if (hint < 0) s_tex_assoc_scan++;
     { static u32 report_frame = 0;
       if ((u32)(s_tex_frame - report_frame) >= 600u) {
           report_frame = s_tex_frame;
-          fprintf(stderr, "[TEX_ASSOC] last 600 frames: first-way %llu, extra-way %llu, full scans %llu (mode %s)%c",
-                  (unsigned long long)s_tex_assoc_first, (unsigned long long)s_tex_assoc_extra,
-                  (unsigned long long)s_tex_assoc_scan, assoc ? "4-way" : "1-way", 10);
+          if (ps3_telem_enabled())
+              fprintf(stderr, "[TEX_ASSOC] last 600 frames: first-way %llu, extra-way %llu, misses/scans %llu (mode %s)%c",
+                      (unsigned long long)s_tex_assoc_first, (unsigned long long)s_tex_assoc_extra,
+                      (unsigned long long)s_tex_assoc_scan, assoc ? "O(1)-hash" : "1-way", 10);
           s_tex_assoc_first = s_tex_assoc_extra = s_tex_assoc_scan = 0;
       } }
-    for (int pass = 0; pass < 2 && slot < 0; pass++) {
+    const int npasses = assoc ? 1 : 2;
+    for (int pass = 0; pass < npasses && slot < 0; pass++) {
       int lo = 0, hi = VP_TEX_SLOTS;
       if (pass == 0) { if (hint < 0 || hint >= VP_TEX_SLOTS) continue; lo = hint; hi = hint + 1; }
       for (int i = lo; i < hi; i++) {
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
             && c->cube == cube && c->face_stride == face_stride) {
-            if (c->used) { tex_assoc_note(hh, i, assoc); return i; }   /* already bound this frame */
+            if (c->used) { if (!assoc) tex_assoc_note(hh, i, 0); return i; }   /* already bound this frame */
             c->lru = s_tex_frame;
             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
               if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
@@ -6050,7 +6121,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                 cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
                                      : tex_csum_faces(vm_base + c->off, nb, face_stride);
             if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
-            if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; tex_assoc_note(hh, i, assoc); return i; }
+            if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; if (!assoc) tex_assoc_note(hh, i, 0); return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
       }
@@ -6208,8 +6279,9 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
           fprintf(stderr, "[TEXSRC]    data starts at off%+ld (level0=%u bytes)%c",
                   start_delta, w * h * bpp, 10); } } }
     if (slot < 0) slot = freeslot;
-    if (slot >= 0) tex_assoc_note(hh, slot, assoc);
     VPTexSlot* t = &s_d3d.vp_tex[slot];
+    if (assoc && (t->key != key_off || t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->face_stride != face_stride))
+        tex_hash_unlink(slot);
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -6284,6 +6356,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * cube path copies 6 subresources and writes a 6x upload buffer -- which
      * crashes. */
     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->nlev != _nlev)) {
+        if (assoc) tex_hash_unlink(slot);
         defer_release(t->res); t->res = NULL;   /* earlier draws in this list may use it */
         defer_release(t->up);  t->up = NULL;
         tp_defer_free(t);                       /* v32f: pool pages back after GPU idle */
@@ -6753,6 +6826,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     t->nlev = _nlev;   /* v146 */
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->face_stride = face_stride; t->used = 1; t->lru = s_tex_frame;
+    if (assoc) tex_hash_link(slot, hh); else tex_assoc_note(hh, slot, 0);
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
                                        : tex_csum_faces(vm_base + off, nb, face_stride);
@@ -7436,8 +7510,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 s_fl_k = kwords; s_fl_slot = slot; s_fl_frame = s_frame_no; s_fl_par = s_d3d.vp_parity; s_fl_wr++;
             }
             if (s_frame_no / 600u != s_fl_rep) { s_fl_rep = s_frame_no / 600u;
-                fprintf(stderr, "[FPCB_STAGE] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_fl_hit,
-                        (unsigned long long)s_fl_wr, 100.0 * s_fl_hit / (double)(s_fl_hit + s_fl_wr + 1), 10);
+                if (ps3_telem_enabled())
+                    fprintf(stderr, "[FPCB_STAGE] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_fl_hit,
+                            (unsigned long long)s_fl_wr, 100.0 * s_fl_hit / (double)(s_fl_hit + s_fl_wr + 1), 10);
                 s_fl_hit = s_fl_wr = 0; }
         }
     }
@@ -7478,8 +7553,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_slot;
             s_vcb_hit++;
             if (s_frame_no / 600u != s_vcb_rep) { s_vcb_rep = s_frame_no / 600u;
-                fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
-                        (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
+                if (ps3_telem_enabled())
+                    fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
+                            (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
                 s_vcb_hit = s_vcb_full = 0; }
             return;
         }
@@ -8825,11 +8901,13 @@ void rsx_d3d12_heartbeat(void)
     }
     char lps[32];
     if (lp) snprintf(lps, sizeof lps, "%llu ms ago", (unsigned long long)(now - lp)); else snprintf(lps, sizeof lps, "never");
-    fprintf(stderr, "[HEARTBEAT] t=%.0fs flips %u (+%u) presents %lld (+%lld) frames +%u | last present %s, last frame %u draws"
-                    " | device 0x%08lX, present failures %ld (last 0x%08lX) | vram %llu/%llu MB\n",
-            (double)(now - t0) / 1000.0, fl, fl - flips0, pr, pr - pres0, (unsigned)(rf - rf0), lps, (unsigned)s_dbg_last_draws,
-            (unsigned long)rr, (long)s_present_fail_n, (unsigned long)s_present_fail_hr, vu, vb);
-    fflush(stderr);
+    if (ps3_telem_enabled() || s_present_fail_n > 0 || rr != S_OK) {
+        fprintf(stderr, "[HEARTBEAT] t=%.0fs flips %u (+%u) presents %lld (+%lld) frames +%u | last present %s, last frame %u draws"
+                        " | device 0x%08lX, present failures %ld (last 0x%08lX) | vram %llu/%llu MB\n",
+                (double)(now - t0) / 1000.0, fl, fl - flips0, pr, pr - pres0, (unsigned)(rf - rf0), lps, (unsigned)s_dbg_last_draws,
+                (unsigned long)rr, (long)s_present_fail_n, (unsigned long)s_present_fail_hr, vu, vb);
+        fflush(stderr);
+    }
     flips0 = fl; pres0 = pr; rf0 = rf;
 }
 /* ---- v225A hitch / drop telemetry --------------------------------------------------------------------
@@ -9194,10 +9272,11 @@ static void black_probe_read(void)
                 ep, (now - black_t0) / 1000.0, mean, lit, cnt, s_bp_info.recs, s_bp_info.disp, 10);
     }
     if (now - win0 >= 10000) {
-        fprintf(stderr, "[LUMA] t=%.0f s, 10 s: %u probes, %u black, mean luma %.1f (min %.1f max %.1f)%s; frame splits %u,"
-                        " draw calls dropped at a full record buffer %u%c",
-                (now - t0) / 1000.0, w_n, w_black, w_n ? w_sum / w_n : 0.0, w_min, w_max, in_black ? " [BLACK now]" : "",
-                s_split_win, s_capfull_win, 10);
+        if (ps3_telem_enabled() || w_black > 0 || s_capfull_win > 0)
+            fprintf(stderr, "[LUMA] t=%.0f s, 10 s: %u probes, %u black, mean luma %.1f (min %.1f max %.1f)%s; frame splits %u,"
+                            " draw calls dropped at a full record buffer %u%c",
+                    (now - t0) / 1000.0, w_n, w_black, w_n ? w_sum / w_n : 0.0, w_min, w_max, in_black ? " [BLACK now]" : "",
+                    s_split_win, s_capfull_win, 10);
         win0 = now; w_n = w_black = 0; w_sum = 0; w_min = 1e9; w_max = 0; s_split_win = 0; s_capfull_win = 0;
     }
 }
@@ -10146,8 +10225,9 @@ static void render_frame_exec(void)
                 extern volatile long g_v244_tex_null, g_v244_tex_noslot;
                 static u32 rep = 0; g_v244_tex_null++;
                 if (s_frame_no / 600u != rep) { rep = s_frame_no / 600u;
-                    fprintf(stderr, "[TEXNULL] v244 last ~600 frames: %ld set texture units bound NULL (black), %ld uploads out of slots%c",
-                            g_v244_tex_null, g_v244_tex_noslot, 10);
+                    if (ps3_telem_enabled() || g_v244_tex_noslot > 0)
+                        fprintf(stderr, "[TEXNULL] v244 last ~600 frames: %ld set texture units bound NULL (black), %ld uploads out of slots%c",
+                                g_v244_tex_null, g_v244_tex_noslot, 10);
                     g_v244_tex_null = 0; g_v244_tex_noslot = 0; } }
             /* TEX_BINDDBG=<N>: a unit that ends up with a NULL SRV. The draw is
              * still recorded, lit and transformed -- it just samples nothing,
@@ -12201,8 +12281,9 @@ static void d3d12_clear_inner(void* ud, u32 flags, u32 color, float depth, u8 st
         render_frame();
         s_clear_presents++;
         if (s_ffb_cfg > 0 && (s_clear_presents % 600u) == 0) {   /* v237A */
-            fprintf(stderr, "[FLIP_FIFO_BOUNDARY] last 600 clear presents: %llu ended by a walked FIFO flip (%llu the size test, %llu the same-flip test would have merged)%c",
-                    (unsigned long long)s_ffb_used, (unsigned long long)s_ffb_small, (unsigned long long)s_ffb_same, 10);
+            if (ps3_telem_enabled())
+                fprintf(stderr, "[FLIP_FIFO_BOUNDARY] last 600 clear presents: %llu ended by a walked FIFO flip (%llu the size test, %llu the same-flip test would have merged)%c",
+                        (unsigned long long)s_ffb_used, (unsigned long long)s_ffb_small, (unsigned long long)s_ffb_same, 10);
             s_ffb_used = s_ffb_small = s_ffb_same = 0;
         }
     }
@@ -16000,6 +16081,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     if (!s_d3d.draws) s_d3d.draws = s_draw_buf[0];   /* v59 */
     memset(&s_d3d, 0, sizeof(s_d3d));
+    tex_hash_reset();
     s_d3d.width = width;
     s_d3d.height = height;
     {   /* v154 RES_SCALE */
