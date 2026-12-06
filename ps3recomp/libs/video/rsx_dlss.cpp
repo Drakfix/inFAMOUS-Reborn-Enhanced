@@ -225,17 +225,33 @@ std::map<uint32_t, uint32_t> s_zeta_votes;
  * two frames is how far every STATIC object's c259 (its position relative to the camera) shifted: t_prev - t_cur.
  * Objects are matched across frames by program, material, vertex count and orientation (c256..c258); the shift
  * most of them agree on wins, so moving cars and people do not disturb it. */
-struct CamVote { uint32_t n; float m[16]; float zs, zo; };
-std::map<uint64_t, CamVote> s_cam_votes;
-struct ObjT { float t[3]; uint32_t n; };
-std::map<uint64_t, ObjT> s_obj_cur, s_obj_prev;
-int s_obj_prev_valid = 0;
+struct CamSlot { uint64_t key; uint32_t stamp, n; float m[16]; float zs, zo; };
+enum { CAM_CAP = 256, OBJ_CAP = 32768, OBJ_MAX_USED = 16384 };
+static CamSlot s_cam_tab[CAM_CAP];
+static uint16_t s_cam_used[CAM_CAP];
+static uint32_t s_cam_nused = 0, s_cam_stamp = 1;
 
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull)
+struct ObjSlot { uint64_t key; uint32_t stamp, n; float t[3]; };
+static ObjSlot s_obj_tab[2][OBJ_CAP];
+static uint16_t s_obj_used[2][OBJ_MAX_USED];
+static uint32_t s_obj_nused[2] = { 0, 0 }, s_obj_stamp[2] = { 1, 1 };
+static int s_obj_cur_idx = 0, s_obj_prev_valid = 0;
+
+inline uint64_t mix64(uint64_t x)
 {
-    const unsigned char* b = (const unsigned char*)p;
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+inline uint64_t hash_words64(const void* p, size_t nwords, uint64_t seed = 0x9e3779b97f4a7c15ULL)
+{
+    const uint64_t* w = (const uint64_t*)p;
+    uint64_t h = seed;
+    for (size_t i = 0; i < nwords; i++) {
+        uint64_t v; memcpy(&v, &w[i], sizeof(v));
+        h = mix64(h ^ v);
+    }
+    return h ? h : 1ULL;
 }
 inline int uses(const uint32_t* cu, int i) { return (cu[i >> 5] >> (i & 31)) & 1u; }
 
@@ -244,20 +260,41 @@ void cam_note(const rsx_dlss_draw_info* di)
     if (!di->cuse || !di->consts) return;
     const float* c = di->consts;
     if (uses(di->cuse, 263) && uses(di->cuse, 264) && uses(di->cuse, 265) && uses(di->cuse, 266)) {
-        const uint64_t h = fnv(c + 263 * 4, 64);
-        CamVote& v = s_cam_votes[h];
-        if (!v.n) {   /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
-            for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) v.m[r * 4 + k] = c[(263 + k) * 4 + r];
-            v.zs = di->posscale[2]; v.zo = di->posoffset[2];
+        const uint64_t h = hash_words64(c + 263 * 4, 8);
+        const uint32_t base = (uint32_t)h & (CAM_CAP - 1);
+        for (uint32_t p = 0; p < 16; p++) {
+            const uint32_t idx = (base + p) & (CAM_CAP - 1);
+            CamSlot& s = s_cam_tab[idx];
+            if (s.stamp != s_cam_stamp) {
+                s.stamp = s_cam_stamp; s.key = h; s.n = 1;
+                for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) s.m[r * 4 + k] = c[(263 + k) * 4 + r];
+                s.zs = di->posscale[2]; s.zo = di->posoffset[2];
+                if (s_cam_nused < CAM_CAP) s_cam_used[s_cam_nused++] = (uint16_t)idx;
+                break;
+            }
+            if (s.key == h) { s.n++; break; }
         }
-        v.n++;
     }
     if (uses(di->cuse, 256) && uses(di->cuse, 257) && uses(di->cuse, 258) && uses(di->cuse, 259) && c[259 * 4 + 3] == 1.0f) {
-        uint64_t h = fnv(c + 256 * 4, 48);                 /* orientation/scale columns */
-        h = fnv(&di->vs_hash, 4, h); h = fnv(&di->fp_addr, 4, h); h = fnv(&di->vcount, 4, h);
-        ObjT& o = s_obj_cur[h];
-        if (!o.n) { o.t[0] = c[259 * 4 + 0]; o.t[1] = c[259 * 4 + 1]; o.t[2] = c[259 * 4 + 2]; }
-        o.n++;
+        uint64_t h = hash_words64(c + 256 * 4, 6);
+        const uint64_t meta = ((uint64_t)di->vs_hash << 32) | (uint64_t)di->fp_addr;
+        h = mix64(h ^ meta ^ ((uint64_t)di->vcount * 0x9E3779B185EBCA87ULL));
+        if (!h) h = 1ULL;
+        const int cur = s_obj_cur_idx;
+        const uint32_t st = s_obj_stamp[cur];
+        const uint32_t base = (uint32_t)h & (OBJ_CAP - 1);
+        for (uint32_t p = 0; p < 32; p++) {
+            const uint32_t idx = (base + p) & (OBJ_CAP - 1);
+            ObjSlot& o = s_obj_tab[cur][idx];
+            if (o.stamp != st) {
+                if (s_obj_nused[cur] >= OBJ_MAX_USED) break;
+                o.stamp = st; o.key = h; o.n = 1;
+                o.t[0] = c[259 * 4 + 0]; o.t[1] = c[259 * 4 + 1]; o.t[2] = c[259 * 4 + 2];
+                s_obj_used[cur][s_obj_nused[cur]++] = (uint16_t)idx;
+                break;
+            }
+            if (o.key == h) { o.n++; break; }
+        }
     }
 }
 
@@ -265,48 +302,75 @@ void cam_note(const rsx_dlss_draw_info* di)
 void cam_finish(Batch& b)
 {
     b.cam_valid = 0; b.delta_valid = 0;
-    const CamVote* best = nullptr; uint32_t total = 0;
-    for (const auto& kv : s_cam_votes) { total += kv.second.n; if (!best || kv.second.n > best->n) best = &kv.second; }
+    const CamSlot* best = nullptr; uint32_t total = 0;
+    for (uint32_t i = 0; i < s_cam_nused; i++) {
+        const CamSlot& s = s_cam_tab[s_cam_used[i]];
+        total += s.n;
+        if (!best || s.n > best->n) best = &s;
+    }
     if (best && best->n >= 20 && best->n * 4 >= total) {
         memcpy(b.cam, best->m, sizeof b.cam);
         for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * best->m[8 + k] + best->zo * best->m[12 + k];   /* GL z -> D3D z */
         b.cam_valid = 1;
     }
     if (s_obj_prev_valid) {
-        std::vector<std::array<float, 3>> d;
-        for (const auto& kv : s_obj_cur) {
-            if (kv.second.n != 1) continue;                    /* instanced copies are ambiguous */
-            auto it = s_obj_prev.find(kv.first);
-            if (it == s_obj_prev.end() || it->second.n != 1) continue;
-            d.push_back({ it->second.t[0] - kv.second.t[0], it->second.t[1] - kv.second.t[1], it->second.t[2] - kv.second.t[2] });
+        static float d[2048][3];
+        size_t dn = 0;
+        const int cur = s_obj_cur_idx, prev = cur ^ 1;
+        const uint32_t st_prev = s_obj_stamp[prev];
+        const uint32_t ncur = s_obj_nused[cur];
+        for (uint32_t i = 0; i < ncur && dn < 2048; i++) {
+            const ObjSlot& o = s_obj_tab[cur][s_obj_used[cur][i]];
+            if (o.n != 1) continue;                    /* instanced copies are ambiguous */
+            const uint32_t base = (uint32_t)o.key & (OBJ_CAP - 1);
+            for (uint32_t p = 0; p < 32; p++) {
+                const ObjSlot& po = s_obj_tab[prev][(base + p) & (OBJ_CAP - 1)];
+                if (po.stamp != st_prev) break;
+                if (po.key == o.key) {
+                    if (po.n == 1) {
+                        d[dn][0] = po.t[0] - o.t[0];
+                        d[dn][1] = po.t[1] - o.t[1];
+                        d[dn][2] = po.t[2] - o.t[2];
+                        dn++;
+                    }
+                    break;
+                }
+            }
         }
-        if (d.size() >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
+        if (dn >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
             size_t bi = 0, bn = 0;
-            for (size_t i = 0; i < d.size(); i += (d.size() > 400 ? d.size() / 400 : 1)) {
+            const size_t step = dn > 64 ? dn / 64 : 1;
+            for (size_t i = 0; i < dn; i += step) {
                 size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[i][0]) < 0.5f && fabsf(e[1] - d[i][1]) < 0.5f && fabsf(e[2] - d[i][2]) < 0.5f) n++;
+                const float ax = d[i][0], ay = d[i][1], az = d[i][2];
+                for (size_t j = 0; j < dn; j++)
+                    if (fabsf(d[j][0] - ax) < 0.5f && fabsf(d[j][1] - ay) < 0.5f && fabsf(d[j][2] - az) < 0.5f) n++;
                 if (n > bn) { bn = n; bi = i; }
             }
-            if (bn >= 6 && bn * 3 >= d.size()) {
+            if (bn >= 6 && bn * 3 >= dn) {
                 double s[3] = {0, 0, 0}; size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[bi][0]) < 0.5f && fabsf(e[1] - d[bi][1]) < 0.5f && fabsf(e[2] - d[bi][2]) < 0.5f) {
-                        s[0] += e[0]; s[1] += e[1]; s[2] += e[2]; n++; }
+                const float ax = d[bi][0], ay = d[bi][1], az = d[bi][2];
+                for (size_t j = 0; j < dn; j++)
+                    if (fabsf(d[j][0] - ax) < 0.5f && fabsf(d[j][1] - ay) < 0.5f && fabsf(d[j][2] - az) < 0.5f) {
+                        s[0] += d[j][0]; s[1] += d[j][1]; s[2] += d[j][2]; n++; }
                 for (int k = 0; k < 3; k++) b.delta[k] = (float)(s[k] / (double)n);
                 b.delta_valid = 1;
             }
-            static int nlog = 0;
-            if (nlog < 12 || (nlog % 600) == 0)
+            static int nlog = 0, s_telem = -1;
+            if (s_telem < 0) { const char* e = getenv("PS3_TELEM"); s_telem = (e && *e == '1') ? 1 : 0; }
+            if (nlog < 4 || ((g.probe || s_telem) && (nlog % 600) == 0))
                 fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
                         b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
-                        b.delta[0], b.delta[1], b.delta[2], bn, d.size(), 10);
+                        b.delta[0], b.delta[1], b.delta[2], bn, dn, 10);
             nlog++;
         }
     }
-    s_obj_prev.swap(s_obj_cur); s_obj_cur.clear();
+    s_cam_nused = 0;
+    if (++s_cam_stamp == 0) { memset(s_cam_tab, 0, sizeof(s_cam_tab)); s_cam_stamp = 1; }
+    s_obj_cur_idx ^= 1;
+    s_obj_nused[s_obj_cur_idx] = 0;
+    if (++s_obj_stamp[s_obj_cur_idx] == 0) { memset(s_obj_tab[s_obj_cur_idx], 0, sizeof(s_obj_tab[0])); s_obj_stamp[s_obj_cur_idx] = 1; }
     s_obj_prev_valid = 1;
-    s_cam_votes.clear();
 }
 
 /* ---------------------------------------------------------------- probe (one gameplay frame's constants) */

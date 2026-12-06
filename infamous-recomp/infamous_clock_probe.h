@@ -10,7 +10,7 @@
 // v150: F7 cap toggle. Declared by hand (no <windows.h> in this header: stubs.cpp includes it).
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
-static inline bool icp_f7_down() { return (GetAsyncKeyState(0x76) & 0x8000) != 0; }
+static inline bool icp_f7_down() { return !(GetAsyncKeyState(0x12) & 0x8000) && (GetAsyncKeyState(0x76) & 0x8000) != 0; }
 #else
 static inline bool icp_f7_down() { return false; }
 #endif

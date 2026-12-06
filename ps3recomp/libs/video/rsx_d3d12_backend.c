@@ -7089,7 +7089,7 @@ static void lod_scale_tick(void)
     }
     if (!s_lod_ht || !vm_base) return;
     { static int f5_was = 0;
-      const int f5 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F5) & 0x8000);
+      const int f5 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F5) & 0x8000);
       if (f5 && !f5_was) {
           s_lod_on = !s_lod_on; u32 restored = 0;
           for (u32 i = 0; i < LOD_HT; i++) { LodRec* r = &s_lod_ht[i]; if (!r->ea) continue;
@@ -11524,13 +11524,14 @@ skip_dump_consider: ;
      * rsxcap/frame_NN (no special launcher needed). 2026-10-04. */
     { static int f9_left = 0, f9_idx = 100, f9_wait = 0;
       { static int f6_was = 0;   /* v152: F6 = coarse-world restriction off/on (test for late-appearing cars) */
-        const int f6 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F6) & 0x8000);
+        const int no_alt = !(GetAsyncKeyState(VK_MENU) & 0x8000);
+        const int f6 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && no_alt && (GetAsyncKeyState(VK_F6) & 0x8000);
         if (f6 && !f6_was) { g_lsk_f6_off = !g_lsk_f6_off;
             fprintf(stderr, "[LODSKY] v152 F6 -> coarse-world restriction %s%c", g_lsk_f6_off ? "OFF" : "ON", 10); }
         f6_was = f6; }
       { static int f4_was = 0;   /* v163c: F4 = job-205 main-view occlusion tree normal / neutral(+) / neutral(-) */
         extern volatile int g_occ_live;
-        const int f4 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F4) & 0x8000);
+        const int f4 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F4) & 0x8000);
         if (f4 && !f4_was) { int m = g_occ_live < 0 ? 0 : g_occ_live; g_occ_live = (m + 1) % 3;
             fprintf(stderr, "[occ] F4 -> mode %d (%s)%c", g_occ_live,
                     g_occ_live == 0 ? "normal occlusion" : g_occ_live == 1 ? "occluder planes neutral d=+1e30" : "occluder planes neutral d=-1e30", 10); }
@@ -11544,7 +11545,7 @@ skip_dump_consider: ;
         static int cv = -1, f8_was = 0, logged = 0; extern uint8_t* vm_base;
         if (cv < 0) { const char* e = getenv("CULL_VP_SCALE"); cv = (e && *e == '0') ? 0 : 1;
             fprintf(stderr, "[CULLVP] v175 SPU cull viewport scaling %s (RES_SCALE %.0f; F8 toggles)%c", cv ? "ON" : "off", s_res_scale, 10); }
-        const int f8 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F8) & 0x8000);
+        const int f8 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F8) & 0x8000);
         if (f8 && !f8_was) { cv = !cv; fprintf(stderr, "[CULLVP] F8 -> %s%c", cv ? "ON (cull at render resolution)" : "off (cull at 720p, game default)", 10); }
         f8_was = f8;
         if (vm_base && s_res_scale > 1.0f) {
@@ -11568,14 +11569,14 @@ skip_dump_consider: ;
                 fprintf(stderr, "[CULLVP] block at 0x008E40F8 not recognised (w=%u h=%u %g %g %g %g) -- left alone%c", w, h, v[0], v[1], v[2], v[3], 10); }
         } }
       { static int f5x_was = 0;  /* v231: F5 toggles the LOD_CLASS_SCALE draw distance live */
-        const int f5x = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F5) & 0x8000);
+        const int f5x = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F5) & 0x8000);
         if (f5x && !f5x_was) { g_lodx_f5_off = !g_lodx_f5_off;
             fprintf(stderr, "[LODX] F5 -> draw-distance scale %s%c", g_lodx_f5_off ? "OFF (original pop-in)" : "ON", 10); }
         f5x_was = f5x; }
       lodtab_tick();             /* v231 LOD_CLASS_SCALE draw-distance table */
       lod_scale_tick();          /* v160 LOD_DIST_SCALE (+ F5 toggle) */
       { static int f3_was = 0;   /* v159: F3 = guest memory dump + the F9 capture */
-        const int f3 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F3) & 0x8000);
+        const int f3 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F3) & 0x8000);
         if (f3 && !f3_was) {
             ps3_guest_memdump();
             { static int ge = -1; if (ge < 0) { const char* e = getenv("GEOM_DUMP"); ge = (e && *e == '0') ? 0 : 1; }
@@ -11584,7 +11585,7 @@ skip_dump_consider: ;
                 fprintf(stderr, "[RSXCAP] F3: capturing the next 3 frames (with the memory dump)%c", 10); }
         }
         f3_was = f3; }
-      if (s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && (GetAsyncKeyState(VK_F9) & 0x8000)) {
+      if (s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F9) & 0x8000)) {
           if (!f9_wait) { f9_left = 3; f9_wait = 1; s_cp_armed = 1;
               fprintf(stderr, "[RSXCAP] F9: capturing the next 3 frames%c", 10); }
       } else f9_wait = 0;
