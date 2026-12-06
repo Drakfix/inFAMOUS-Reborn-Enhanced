@@ -390,6 +390,9 @@ typedef struct spu_context {
      * manager then ran its buffer loop a second time on the job's registers
      * and died in its own assert (the song-freeze). */
     uint32_t drain_ret_pc;
+
+    /* Per-context cached MFC engine pointer to eliminate per-channel lookup. */
+    void*    mfc_cached;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
@@ -798,7 +801,10 @@ extern volatile int g_yz_lockstep_on;   /* inline gate: skip the call when locks
 void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
 /* Restore image_id after a call-bracket (adopt-on-serve); re-applies the
  * persistent LS-0xA00 workload module if one is set. */
-void spu_img_restore(spu_context* ctx, int32_t saved_img);
+static inline void spu_img_restore(spu_context* ctx, int32_t saved_img)
+{
+    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
+}
 /* Wake a host thread blocked in a channel wait (channel-stall milestone). */
 void spu_ch_wake(spu_context* ctx);
 /* Runaway lifted-call recursion guard. A lifted brsl/bisl nests a real host

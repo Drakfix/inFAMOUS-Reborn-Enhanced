@@ -550,15 +550,13 @@ static SRWLOCK      s_mfc_claim_lock = SRWLOCK_INIT;
 
 static mfc_engine* mfc_for(spu_context* ctx)
 {
-    /* Per-thread one-entry cache (2026-10-04): mfc_for runs on EVERY channel op
-     * and was a linear scan of the slot table (10-18% of SPU threads). A hit is
-     * validated against the slot's owner, so a released/reused slot just misses. */
-    static SPU_TLS spu_context* t_mctx; static SPU_TLS int t_mslot = -1;
-    if (ctx == t_mctx && t_mslot >= 0 && s_mfc_slots[t_mslot].ctx == ctx)
-        return &s_mfc_slots[t_mslot].mfc;
+    if (__builtin_expect(ctx->mfc_cached != NULL, 1))
+        return (mfc_engine*)ctx->mfc_cached;
     for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
-        if (s_mfc_slots[i].ctx == ctx) { t_mctx = ctx; t_mslot = i;
-            return &s_mfc_slots[i].mfc; }
+        if (s_mfc_slots[i].ctx == ctx) {
+            ctx->mfc_cached = &s_mfc_slots[i].mfc;
+            return &s_mfc_slots[i].mfc;
+        }
 
     /* No slot yet: take one. The engine is initialized before the slot is
      * published, so it is never visible to anyone in a half-reset state. */
@@ -569,6 +567,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
         mfc_engine_init(&s_mfc_slots[i].mfc);
         s_mfc_slots[i].ctx = ctx;
         e = &s_mfc_slots[i].mfc;
+        ctx->mfc_cached = e;
     }
     if (!e) {
         /* Out of slots: fall back to a shared engine (correct for single-SPU).
@@ -604,6 +603,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
+    ctx->mfc_cached = NULL;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     for (int i = 0; i < SPU_MAX_CONTEXTS; i++) {
         if (s_mfc_slots[i].ctx != ctx) continue;
@@ -2309,6 +2309,7 @@ static int s_ovl_src_count = 0;
  * entry can match: no EA-keyed entry registered, and either the GET is < 512 B (signatures need >= 512) or the
  * first word of the data is not the first word of any signature (bitmap; false positives just run the loop). */
 static int s_ovl_n_ea = 0;               /* entries keyed by source EA (has_sig == 0) */
+volatile int g_spu_ovl_fast_skip = 0;    /* inline fast skip gate for spu_dma.h (< 512B GETs) */
 static uint32_t s_ovl_sigbits[128];      /* 4096-bit filter over the first word of every signature */
 static int s_ovl_filter = -1;
 static inline uint32_t spu_ovl_sigbit(const uint8_t* p) { uint32_t w; memcpy(&w, p, 4); return (w * 0x9E3779B1u) >> 20; }
@@ -2320,6 +2321,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         s_ovl_src[s_ovl_src_count].has_sig = 0;
         s_ovl_n_ea++;                    /* v156: before the entry becomes visible */
+        g_spu_ovl_fast_skip = 0;
         s_ovl_src_count++;
     }
 }
@@ -2557,9 +2559,18 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
     { static int s_nd = -1;
       if (__builtin_expect(s_nd != 0 || g_occ_live > 0, 0)) {
           if (s_nd < 0) { const char* e1 = getenv("OCC_DIAG"); const char* e2 = getenv("OCC_OFF"); const char* e3 = getenv("SPU_DUMP_OVL");
-                          s_nd = (((e1 && *e1 == '1') || (e2 && *e2 > '0')) ? 1 : 0) | ((e3 && *e3) ? 2 : 0); }
+                          s_nd = (((e1 && *e1 == '1') || (e2 && *e2 > '0')) ? 1 : 0) | ((e3 && *e3) ? 2 : 0);
+                          if (s_ovl_filter > 0 && !s_ovl_n_ea && s_nd == 0) g_spu_ovl_fast_skip = 1; }
           if ((s_nd & 1) || g_occ_live > 0) spu_occ_probe(ctx, ea, ls, size);
           if (s_nd & 2) spu_ovl_dump(ctx, ea, lsa, ls, size);
+      }
+      if (__builtin_expect(s_ovl_filter < 0, 0)) {
+          const char* e = getenv("SPU_OVL_FILTER");
+          s_ovl_filter = (e && *e == '0') ? 0 : 1;
+          fprintf(stderr, "[spu] v156 overlay GET filter: %s (SPU_OVL_FILTER=0 off)\n", s_ovl_filter ? "ON" : "off");
+      }
+      if (__builtin_expect(!g_spu_ovl_fast_skip && s_ovl_filter > 0 && !s_ovl_n_ea && s_nd == 0, 0)) {
+          g_spu_ovl_fast_skip = 1;
       } }
     for (unsigned slot = 0; slot < 4; ++slot) {
         if (!ctx->resident_code[slot].image_id) continue;
@@ -2571,11 +2582,6 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
     }
     /* v156: early out when no registered source can match (see s_ovl_filter) */
     if (__builtin_expect(s_ovl_filter != 0, 1)) {
-        if (__builtin_expect(s_ovl_filter < 0, 0)) {
-            const char* e = getenv("SPU_OVL_FILTER");
-            s_ovl_filter = (e && *e == '0') ? 0 : 1;
-            fprintf(stderr, "[spu] v156 overlay GET filter: %s (SPU_OVL_FILTER=0 off)\n", s_ovl_filter ? "ON" : "off");
-        }
         if (s_ovl_filter && !s_ovl_n_ea) {
             if (size < 512) return;
             const uint32_t b = spu_ovl_sigbit(ls);

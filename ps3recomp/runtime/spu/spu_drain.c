@@ -257,15 +257,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         fprintf(stderr, "[pm-jobdrain] ring-full spin: marked %d pending records done\n", marked);
 }
 
-/* Restore the active image after a lifted call bracket. The brsl/bisl emission
- * saves image_id in a call-site local and hands it back here so an image
- * adopted inside the callee cannot leak into the caller's continuation. A
- * persistent LS-0xA00 workload module (module_img_a00) is re-applied since the
- * plain restore would undo it. */
-void spu_img_restore(spu_context* ctx, int32_t saved_img)
-{
-    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
-}
+/* spu_img_restore is now static inline in spu_context.h. */
 
 /* spu_ch_wake now has its real body in spu_channels.c (milestone 3). */
 

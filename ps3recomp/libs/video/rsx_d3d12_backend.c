@@ -898,14 +898,24 @@ static u32 samp_key_norm(u32 k)
     return k;
 }
 /* v156 SAMP_PACK: the table for a recorded draw -- call after vp_record_cb (fp_tex_mask). */
+static u32 s_cur_samp_gen = 1;
 static int samp_table_for_draw(const D3D12DrawRecord* dr)
 {
     if (!s_d3d.samp_heap) return 0;
-    u32 mask = dr->fp_meta_valid ? dr->fp_tex_mask : 0xFFFFu;
-    u32 keys[16];
-    for (int u = 0; u < 16; u++)
-        keys[u] = (s_d3d.cur_texs[u].set && ((mask >> u) & 1u)) ? samp_key_norm(s_d3d.cur_texs[u].samp) : 0u;
-    return samp_table_get(keys);
+    const u32 mask = dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
+    static u32 s_std_gen = 0, s_std_mask = 0xFFFFFFFFu;
+    static int s_std_tbl = 0;
+    if (s_std_gen == s_cur_samp_gen && s_std_mask == mask) return s_std_tbl;
+    u32 keys[16] = {0};
+    for (u32 m = mask; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
+        if (s_d3d.cur_texs[u].set) keys[u] = samp_key_norm(s_d3d.cur_texs[u].samp);
+    }
+    const int tbl = samp_table_get(keys);
+    s_std_gen = s_cur_samp_gen;
+    s_std_mask = mask;
+    s_std_tbl = tbl;
+    return tbl;
 }
 
 typedef struct { float v[4]; } VPSlot;
@@ -4044,7 +4054,11 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
     if (en < 0) { const char* e = getenv("RSX_CUBE_TEX"); en = e ? atoi(e) : 1; }
     if (!en) return 0;
     u32 m = 0;
-    for (int u = 0; u < RSX_D3D_TEX_UNITS; u++) if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
+    const u32 active = dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
+    for (u32 um = active; um; um &= um - 1u) {
+        const u32 u = (u32)__builtin_ctz(um);
+        if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
+    }
     return m;
 }
 
@@ -7992,9 +8006,22 @@ static void flush_graveyard_upto(int mark)
  * before this frame redraws its surface reads last frame's alias). */
 static struct { u32 off; int slot; } s_rt_latest[64];
 static int s_rt_latest_n = 0;
+static u64 s_off_rt_bloom[4];
+static inline void off_rt_bloom_add(u32 off)
+{
+    if (!off) return;
+    const u32 h = ((off >> 12) * 2654435761u) >> 24;
+    s_off_rt_bloom[h >> 6] |= 1ull << (h & 63u);
+}
+static inline int off_rt_bloom_maybe(u32 off)
+{
+    const u32 h = ((off >> 12) * 2654435761u) >> 24;
+    return (int)((s_off_rt_bloom[h >> 6] >> (h & 63u)) & 1ull);
+}
 static int rt_latest_set(u32 off, int slot)
 {
     if (!off || slot < 0) return 0;
+    off_rt_bloom_add(off);
     for (int i = 0; i < s_rt_latest_n; i++) if (s_rt_latest[i].off == off) {
         if (s_rt_latest[i].slot == slot) return 0;
         s_rt_latest[i].slot = slot;
@@ -8006,7 +8033,7 @@ static int rt_latest_set(u32 off, int slot)
 static int off_rt_find(u32 off);
 static int off_rt_latest(u32 off)
 {
-    if (!off) return -1;
+    if (!off || !off_rt_bloom_maybe(off)) return -1;
     for (int i = 0; i < s_rt_latest_n; i++)
         if (s_rt_latest[i].off == off) {
             int sl = s_rt_latest[i].slot;
@@ -8017,7 +8044,7 @@ static int off_rt_latest(u32 off)
 
 static int off_rt_find(u32 off)
 {
-    if (!off) return -1;
+    if (!off || !off_rt_bloom_maybe(off)) return -1;
     for (int i = 0; i < MAX_OFF_RTS; i++)
         if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) return i;
     return -1;
@@ -8077,6 +8104,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
             &IID_ID3D12Resource, (void**)&r->res)))
         return -1;
     r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt; r->cwritten = 0;
+    off_rt_bloom_add(off);
     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
     r->used = 1;
 
@@ -16041,9 +16069,11 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
      * as-seen 0xA1 with the LN flag) is wired up so far; other formats fall
      * back to untextured. */
     u32 base_fmt = format & 0x9F;   /* strip LN(0x20)/UN(0x40) flags */
-    if (unit < RSX_D3D_TEX_UNITS)   /* guest filter/wrap -> sampler key (SAMP_GUEST) */
-        s_d3d.cur_texs[unit].samp = samp_key_from_regs(tex->filter, tex->address, tex->control0)
-                                  | samp_border_bits(tex->border_color);   /* v154 */
+    if (unit < RSX_D3D_TEX_UNITS) {   /* guest filter/wrap -> sampler key (SAMP_GUEST) */
+        const u32 sk = samp_key_from_regs(tex->filter, tex->address, tex->control0)
+                     | samp_border_bits(tex->border_color);   /* v154 */
+        if (s_d3d.cur_texs[unit].samp != sk) { s_d3d.cur_texs[unit].samp = sk; s_cur_samp_gen++; }
+    }
     /* Formats the VP path does not take leave cur_texs[unit] holding the PREVIOUS
      * texture (stale binding). Log each such format once so a title's missing
      * formats are visible (2026-10-04 v27, in-game texture investigation). */
@@ -16145,7 +16175,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                 fprintf(stderr, "[TEXFMT] unit=%u fmt=0x%02X %ux%u mips=%u cube=%d off=0x%X%c",
                         unit, (tex->format >> 8) & 0xFFu, width, height,
                         (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } }
-        s_d3d.cur_texs[unit].set = 1;
+        if (!s_d3d.cur_texs[unit].set) { s_d3d.cur_texs[unit].set = 1; s_cur_samp_gen++; }
     }
     if (base_fmt == 0x81 /* B8 */) {
         s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);

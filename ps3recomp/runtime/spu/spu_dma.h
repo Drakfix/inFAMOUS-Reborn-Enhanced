@@ -302,11 +302,16 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
             pt->stride = d; pt->last_ea = (uint32_t)ea;
         }
         spu_dma_copy(ls_ptr, ea_ptr, size);
-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
-          spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+        { extern volatile int g_spu_ovl_fast_skip, g_occ_live;
+          extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+          if (__builtin_expect(size >= 512u || !g_spu_ovl_fast_skip || g_occ_live > 0 ||
+              (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
+               spu->resident_code[2].image_id | spu->resident_code[3].image_id), 0))
+              spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
     } else if (mfc_is_put(cmd)) {
         if (dmastat) { st->n_put++; st->b_put += size; }
-        extern int  spu_coh_is_reserved(uint32_t);
+        extern volatile int s_coh_armed;
+        extern unsigned char s_coh_bitmap[];
         extern void spu_coh_notify_write_except(uint32_t, const void*);
         extern void spu_lockline_lock(void);
         extern void spu_lockline_unlock(void);
@@ -315,28 +320,37 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         uint32_t a0 = (uint32_t)ea & ~127u;
         uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
         int span_reserved = 0;
-        for (uint32_t a = a0; ; a += 128u) {
-            if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
-            if (a == a1) break;
+        if (__builtin_expect(s_coh_armed != 0, 1)) {
+            for (uint32_t a = a0; ; a += 128u) {
+                uint32_t line = a >> 7;
+                if ((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) { span_reserved = 1; break; }
+                if (a == a1) break;
+            }
         }
         if (span_reserved) {
             if (dmastat) st->n_resv++;
             if (a0 == a1) spu_lockline_lock_ea(a0); else spu_lockline_lock();
             spu_dma_copy(ea_ptr, ls_ptr, size);
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
-                if (a == a1) break;
+            if (__builtin_expect(s_coh_armed != 0, 1)) {
+                for (uint32_t a = a0; ; a += 128u) {
+                    const uint32_t line = a >> 7;
+                    if ((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) spu_coh_notify_write_except(a, spu);
+                    if (a == a1) break;
+                }
             }
             if (a0 == a1) spu_lockline_unlock_ea(a0); else spu_lockline_unlock();
         } else {
             spu_dma_copy(ea_ptr, ls_ptr, size);
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) {
-                    spu_lockline_lock_ea(a);
-                    spu_coh_notify_write_except(a, spu);
-                    spu_lockline_unlock_ea(a);
+            if (__builtin_expect(s_coh_armed != 0, 1)) {
+                for (uint32_t a = a0; ; a += 128u) {
+                    const uint32_t line = a >> 7;
+                    if ((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) {
+                        spu_lockline_lock_ea(a);
+                        spu_coh_notify_write_except(a, spu);
+                        spu_lockline_unlock_ea(a);
+                    }
+                    if (a == a1) break;
                 }
-                if (a == a1) break;
             }
         }
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
