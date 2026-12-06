@@ -221,28 +221,13 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       static int s_kus = -2; if (s_kus == -2) s_kus = ps3_spurs_kick_us();
       if (s_kus >= 0 && usec <= (uint64_t)s_kus) ps3_spurs_kick(); }
 
-#ifdef _WIN32
-    /* BCES00220 brbDriver polls SPU mixer completion through this 1 ms sleep. */
-    if (usec == 1000 && ctx->lr == 0x0055AFDCu) {
-        static __declspec(thread) int precise_wait = -1;
-        if (precise_wait < 0) {
-            const char* wait_env = getenv("PS3_AUDIO_PRECISE_WAIT");
-            precise_wait = wait_env && strcmp(wait_env, "1") == 0;
-            fprintf(stderr, "[audio-timing] brbDriver 1 ms QPC wait %s\n", precise_wait ? "enabled" : "disabled");
-        }
-        if (precise_wait) {
-            audio_precise_wait_1ms();
-            return CELL_OK;
-        }
-    }
-#endif
-
     /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,<lr-hex>:<us>...]: shorten the sleep of a known POLL site.
      * A poll loop re-checks its condition after every usleep, so waking early only makes it notice
      * sooner. inFamous' audio driver (brbDriver, lr 0x0055AFDC) waits for the SPU mixer's double
      * buffer with usleep(1000) about 800x/s; each pass notices "mix done" ~0.5-1.2 ms late, and in
      * heavy scenes that latency is part of why the mixer falls behind real time. A capped sleep
-     * still goes through the high-resolution waitable timer below (no busy spin). */
+     * still goes through the high-resolution waitable timer below (no busy spin).
+     * Placed before the PS3_AUDIO_PRECISE_WAIT 1ms check so explicit PS3_USLEEP_CAP takes precedence. */
     int capped = 0;
     { enum { CAP_MAX = 8 };
       static int s_cap_n = -1; static uint32_t s_cap_lr[CAP_MAX]; static uint32_t s_cap_us[CAP_MAX];
@@ -262,6 +247,22 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       for (int i = 0; i < s_cap_n; i++)
           if ((uint32_t)ctx->lr == s_cap_lr[i] && usec > s_cap_us[i]) { usec = s_cap_us[i]; capped = 1; break; } }
     (void)capped;
+
+#ifdef _WIN32
+    /* BCES00220 brbDriver polls SPU mixer completion through this 1 ms sleep. */
+    if (usec == 1000 && ctx->lr == 0x0055AFDCu) {
+        static __declspec(thread) int precise_wait = -1;
+        if (precise_wait < 0) {
+            const char* wait_env = getenv("PS3_AUDIO_PRECISE_WAIT");
+            precise_wait = wait_env && strcmp(wait_env, "1") == 0;
+            fprintf(stderr, "[audio-timing] brbDriver 1 ms QPC wait %s\n", precise_wait ? "enabled" : "disabled");
+        }
+        if (precise_wait) {
+            audio_precise_wait_1ms();
+            return CELL_OK;
+        }
+    }
+#endif
 
 #ifdef _WIN32
     /* Use high-resolution sleep via waitable timer for better precision */
