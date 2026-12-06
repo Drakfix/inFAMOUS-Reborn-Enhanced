@@ -1034,11 +1034,18 @@ static void audio_sleep_short(uint64_t ns_left, int precise_wait)
 {
 #ifdef _WIN32
     /* v59: Sleep(0) returns at once when nothing else at this (now TIME_CRITICAL) priority
-     * is runnable, so the last 1.5 ms was a hot spin; yield the core instead. */
-    if (ns_left > 1500000ull) {
-        if (precise_wait) audio_precise_wait_1ms();
-        else Sleep(1);
-    } else SwitchToThread();
+     * is runnable, so the last 1.5 ms was a hot spin. With precise_wait, sleep on the
+     * high-res waitable timer (0.25-1.0 ms) instead of spinning ~98% of a CPU core. */
+    if (precise_wait) {
+        uint64_t us = ns_left / 1000ull;
+        if (us > 1000ull) us = 1000ull;
+        else if (us < 250ull) us = 250ull;
+        audio_precise_wait_us(us);
+    } else if (ns_left > 1500000ull) {
+        Sleep(1);
+    } else {
+        SwitchToThread();
+    }
 #else
     (void)precise_wait;
     usleep(ns_left > 1500000ull ? 1000 : 200);
@@ -1227,7 +1234,7 @@ static void audio_mix_loop_paced(void)
 #ifdef _WIN32
     const char* wait_env = getenv("AUDIO_PRECISE_WAIT");
     precise_wait = wait_env && strcmp(wait_env, "1") == 0;
-    fprintf(stderr, "[audio-timing] Host 1 ms QPC wait %s\n", precise_wait ? "enabled" : "disabled");
+    fprintf(stderr, "[audio-timing] Host high-res timer wait %s\n", precise_wait ? "enabled" : "disabled");
 #endif
 #ifdef _WIN32
     /* v59: this thread is the audio clock. TIME_CRITICAL + MMCSS "Pro Audio" so a busy
@@ -1296,7 +1303,7 @@ static void audio_mix_loop_paced(void)
                 if (now - late_t0 < (uint64_t)elastic_us * 1000ull) {
                     audio_feed_device(1);
 #ifdef _WIN32
-                    if (precise_wait) audio_precise_wait_1ms();
+                    if (precise_wait) audio_precise_wait_us(500u);
                     else Sleep(1);
 #else
                     usleep(250);
