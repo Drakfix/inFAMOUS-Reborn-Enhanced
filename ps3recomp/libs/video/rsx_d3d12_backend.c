@@ -401,6 +401,7 @@ typedef struct {
     u32 ppage, pnpages; /* v32f: its 4 KB page range inside that heap */
     u32 nlev;           /* v146: mip levels in the host resource */
     int bcdec;          /* enhanced: BC texture with non-multiple-of-4 size, CPU-decoded into an RGBA8 resource */
+    u32 ww_gen;         /* enhanced TEX_WW: write-watch generation when csum was verified */
 } VPTexSlot;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
@@ -5775,6 +5776,43 @@ static inline int kg_hit(u32 w, u32 h, u32 basef, int cube, u32 cs)
  * A/B phases with (phase / TEXCS_PHASE_DIV) parity 0/1 (in-run A/B; DIV 2 + RF_EARLY_PHASE = a 2x2 factorial).
  * TEXCS_EARLY=1: build + publish the jobs before the render thread's GPU wait, harvest at the prepass (tcs_kick).
  * [TEXCS] every 600 frames. TEXCS unset/0 = old path exactly. Harness: tools/bench/texcs_harness.c. */
+/* Shared write-watch state used by both VC_WW (FIFO) and TEX_WW (TEXCS). */
+static volatile LONG s_ww_epoch = 1;
+static volatile LONG s_ww_done = 0;
+static volatile int s_ww_on = -1;
+static u32* s_ww_gen = NULL;                 /* per 4 KB guest page: generation of the poll that saw it written */
+static volatile u32 s_ww_g = 1, s_ww_all = 0;
+static u8 s_ww_used[4096];
+static inline void ww_mark_used_mb(const u8* p, u32 len)
+{
+    extern uint8_t* vm_base;
+    if (!len) return;
+    const size_t a = (size_t)(p - vm_base) >> 20, b = (size_t)(p + len - 1 - vm_base) >> 20;
+    for (size_t k = a; k <= b && k < 4096; k++) if (!s_ww_used[k]) s_ww_used[k] = 1;
+}
+static inline int ww_region_clean(const u8* p, u32 len, u32 vgen)
+{
+    extern uint8_t* vm_base;
+    if (!len || !s_ww_gen) return 0;
+    const size_t a = (size_t)(p - vm_base) >> 12, b = (size_t)(p + len - 1 - vm_base) >> 12;
+    if (b >= (1u << 20) || a > b) return 0;
+    for (size_t k = a; k <= b; k++) if (s_ww_gen[k] >= vgen) return 0;
+    return 1;
+}
+static int s_tex_ww_cfg = -1;
+static u32 s_pcs_clean[VP_TEX_SLOTS];
+static u64 s_tcs_ww_skip = 0;
+static inline int tex_ww_on(void)
+{
+    if (__builtin_expect(s_tex_ww_cfg < 0, 0)) {
+        const char* e = getenv("TEX_WW");
+        s_tex_ww_cfg = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "[TEX_WW] write-watch texture checksum skip: %s (TEX_WW=0 off)%c",
+                s_tex_ww_cfg ? "ON" : "off", 10);
+    }
+    return s_tex_ww_cfg;
+}
+
 #define TEXCS_MAXJ 8192
 typedef struct { const u8* base; u32 nb, fs, dense; int slot; volatile LONG64 res; } TexCsJob;
 static TexCsJob s_tcj[2][TEXCS_MAXJ];            /* two arrays by generation parity (stragglers never see a refill) */
@@ -5985,6 +6023,15 @@ static u32 tcs_scan_publish(const D3D12DrawRecord* draws, u32 count, u32 g, u32 
             const VPTexSlot* c = &s_d3d.vp_tex[slot];
             rsx_tex_layout tl; rsx_texture_layout(fmt, w, h, &tl);
             const u32 nb = tl.compressed ? (tl.row_bytes * tl.rows) : (w * h * (tl.compressed ? 1u : tl.bytes_per_texel));
+            if (tex_ww_on() && bf != 0x81 && s_ww_on == 1 && s_ww_done == s_ww_epoch &&
+                c->ww_gen > s_ww_all && s_ww_g >= c->ww_gen) {
+                const u32 total_nb = fs ? (fs * 5u + nb) : nb;
+                if (ww_region_clean(vm_base + c->off, total_nb, c->ww_gen)) {
+                    s_pcs_clean[slot] = stamp;
+                    s_tcs_ww_skip++;
+                    continue;
+                }
+            }
             TexCsJob* j = &a[n++];
             j->base = vm_base + c->off; j->nb = nb; j->fs = fs; j->dense = (bf == 0x81); j->slot = slot;
             j->res = 0;
@@ -6008,12 +6055,13 @@ static void tcs_report(unsigned long long dt, u32 n)
             if (tpms == 0.0) { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
                 const unsigned long long c0 = hz_tsc(); Sleep(2); const unsigned long long c1 = hz_tsc(); QueryPerformanceCounter(&q1);
                 tpms = (double)(c1 - c0) / ((double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart); }
-            fprintf(stderr, "[TEXCS] last %llu frames: %.0f checksums/frame (%.0f%% by workers), %.0f taken/frame, phase %.2f ms/frame, %llu serial frames (worker still in)%c",
+            fprintf(stderr, "[TEXCS] last %llu frames: %.0f checksums/frame (%.0f%% by workers), %.0f taken/frame, %.0f ww-skip/frame, phase %.2f ms/frame, %llu serial frames (worker still in)%c",
                     (unsigned long long)s_tcs_frames, (double)s_tcs_jobs / s_tcs_frames,
                     s_tcs_jobs ? 100.0 * (double)s_tcs_byw / (double)s_tcs_jobs : 0.0, (double)s_tcs_take / s_tcs_frames,
+                    (double)s_tcs_ww_skip / s_tcs_frames,
                     tpms > 0.0 ? (double)s_tcs_tsc / tpms / (double)s_tcs_frames : 0.0, (unsigned long long)s_tcs_skip_in, 10);
         }
-        s_tcs_frames = s_tcs_jobs = s_tcs_byw = s_tcs_take = s_tcs_skip_in = s_tcs_tsc = 0;
+        s_tcs_frames = s_tcs_jobs = s_tcs_byw = s_tcs_take = s_tcs_ww_skip = s_tcs_skip_in = s_tcs_tsc = 0;
     }
 }
 /* v235D TEX_FAST_DECODE=1 (default off): exact table-driven decode for uncompressed guest textures
@@ -6219,12 +6267,27 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
              * 16x denser than the general case, which looks at only 1024 words
              * -- one per 900 bytes of a 1280x720 plane -- and can miss a frame
              * that changed little, showing a stale picture. */
+            if (s_pcs_clean[i] == s_tex_frame) {
+                c->used = 1; c->lru = s_tex_frame;
+                if (!assoc) tex_assoc_note(hh, i, 0);
+                return i;
+            }
             u32 cs;
             if (!tcs_take(i, c->off, nb, face_stride, basef == 0x81, &cs))   /* v228 TEXCS: precomputed this frame? */
                 cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
                                      : tex_csum_faces(vm_base + c->off, nb, face_stride);
             if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
-            if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; if (!assoc) tex_assoc_note(hh, i, 0); return i; }
+            if (cs == c->csum) {
+                if (tex_ww_on() && basef != 0x81 && s_ww_on == 1) {
+                    const u32 total_nb = face_stride ? (face_stride * 5u + nb) : nb;
+                    ww_mark_used_mb(vm_base + c->off, total_nb);
+                    MemoryBarrier();
+                    c->ww_gen = s_ww_g + 1u;
+                } else {
+                    c->ww_gen = 0;
+                }
+                c->used = 1; c->lru = s_tex_frame; if (!assoc) tex_assoc_note(hh, i, 0); return i;
+            }
             slot = i; break;                      /* stale: fall through and redo */
         }
       }
@@ -6945,7 +7008,15 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
                                        : tex_csum_faces(vm_base + off, nb, face_stride);
-      if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM; }   /* v193: same rule as the bind check */
+      if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM;
+      if (tex_ww_on() && basef != 0x81 && s_ww_on == 1) {
+          const u32 total_nb = face_stride ? (face_stride * 5u + nb) : nb;
+          ww_mark_used_mb(vm_base + off, total_nb);
+          MemoryBarrier();
+          t->ww_gen = s_ww_g + 1u;
+      } else {
+          t->ww_gen = 0;
+      } }   /* v193: same rule as the bind check */
     #undef TEX_CSUM
     return slot;
 }
@@ -14407,19 +14478,11 @@ static inline u64 vc_fk_probe(const u8* p, u32 len, u64 h)
  * NV406E semaphore ACQUIRE (SPU-skinned vertices are released through it), and rsx_vtx_sync() (labels, references,
  * 2D/transfer methods = our own writes into guest memory). A poll that overflows / fails marks EVERYTHING dirty.
  * [VC_WW] line every 600 frames. ABX 0x10000 still gates VC_FASTKEY itself. */
-static volatile LONG s_ww_epoch = 1;
-static volatile LONG s_ww_done = 0;
-static int s_ww_on = -1;
-static u32* s_ww_gen = NULL;                 /* per 4 KB guest page: generation of the poll that saw it written */
-static volatile u32 s_ww_g = 1, s_ww_all = 0;        /* current generation; everything written as of generation s_ww_all */
+/* v219 VC_WW write-watch tracking (shared s_ww_* state defined above TEXCS). */
 static ULONG_PTR* s_ww_buf = NULL;
 #define WW_BUFN (1u << 18)
 static u64 s_ww_polls, s_ww_pages, s_ww_ovf, s_ww_clean, s_ww_dirty, s_ww_mb; static double s_ww_ms;
 void rsx_ww_bump(void) { s_ww_epoch++; }
-/* v219c: only the 1 MB chunks that hold a fast-path batch's source bytes are polled (a whole-arena poll walked 1M
- * page-table entries: 3.5 ms). A chunk enters the set when a batch identity is stored with it; its first poll then
- * reports everything written since the start -> the identities using it look dirty once (conservative). */
-static u8 s_ww_used[4096];
 /* v220 VC_WSRC=1 (DIAGNOSTIC, needs VC_WW=1 + VC_FASTKEY=1, phase 0):
  * WHO writes the pages that hold vertex-source bytes? Every dirty page the write-watch poll reports inside a page that
  * a fast-path batch reads is counted as "SPU" when an SPU DMA PUT landed in it during this or the previous poll
@@ -14591,15 +14654,7 @@ static int ww_active(void)
     }
     return s_ww_on;
 }
-static inline int ww_region_clean(const u8* p, u32 len, u32 vgen)
-{
-    extern uint8_t* vm_base;
-    if (!len) return 1;
-    const size_t a = (size_t)(p - vm_base) >> 12, b = (size_t)(p + len - 1 - vm_base) >> 12;
-    if (b >= (1u << 20) || a > b) return 0;
-    for (size_t k = a; k <= b; k++) if (s_ww_gen[k] >= vgen) return 0;
-    return 1;
-}
+/* ww_region_clean moved above TEXCS */
 /* v208 VC_PF (default on; VC_PF=0 or ABX 0x80000 = old code): VCACHE lookup latency on the FIFO thread.
  * perf207 FIFO profile: ~10 % of the walking time was ONE load -- the hash-table slot of vc_find (32 MB table, a DRAM
  * miss per batch, ~12k batches/frame) -- plus ~6 % the scalar hit-path index rewrite and ~5 % the masked min/max loop.

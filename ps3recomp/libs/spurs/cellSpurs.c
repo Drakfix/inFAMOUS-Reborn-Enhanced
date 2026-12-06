@@ -2357,6 +2357,14 @@ static int spurs_lane_spin_us(void)
       if (g_abx & 0x08) return us < 50 ? us : 50;   /* v132 ABX 0x08 "less spinning": lane spin 200 -> 50 us */
       return (s_ab && g_ab_mask == 1) ? 0 : us; }
 }
+/* Surgical spin for critical-path w6 (world-cull) without spinning all 12+ other pools on 16-thread CPUs. */
+static int spurs_lane_spin_us_for(u32 wid)
+{
+    const int su = spurs_lane_spin_us();
+    if (su > 0) return su;
+    if (wid == 6 && v242a_ncpu_cached() >= 12) return 60;
+    return 0;
+}
 /* Spin (PAUSE) until *p != v (ne=1) or *p >= v (ne=0), at most us microseconds. */
 static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
 {
@@ -2930,7 +2938,7 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
 #endif
     for (;;) {
         struct spurs_pm_worker_arg j;
-        if (last_busy && lp->gen == my) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->gen, my, 1, su); }
+        if (last_busy && lp->gen == my) { int su = spurs_lane_spin_us_for(lp->job.wid); if (su) spurs_lane_spin(&lp->gen, my, 1, su); }
         /* v132 ABX 0x04: while the PPU waits on THIS workload, its lanes stay hot (spin) instead of parking */
         while (lp->gen == my && spurs_tw_boost_wid(lp->job.wid) && !v242a_feat(&s_v242a_noboost, -1)) spurs_lane_spin(&lp->gen, my, 1, 50);   /* v242A V242A_NOBOOST */
         AcquireSRWLockExclusive(&lp->lk);
@@ -3166,7 +3174,7 @@ static unsigned spurs_run_lane_kickable(u32 wid, u32 nl, u32 sn, spu_lifted_entr
     if (t_kicked) {
         const long kw = t_kick_w; const u32 tgt = kw ? (u32)kw : lp->nworkers;   /* v242A V242A_WIDTH */
         if (kw) { g_spurs_pm_poll_hook = 0; sum += v242a_kernel_extra(lp, kw, sn, fn, image_id, pm, sz, arg, wid, ea); }
-        if ((u32)lp->done < tgt) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
+        if ((u32)lp->done < tgt) { int su = spurs_lane_spin_us_for(wid); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
         AcquireSRWLockExclusive(&lp->lk);
         while ((u32)lp->done < tgt) SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
         for (u32 i = 0; i < tgt; i++) { sum += lp->polls[i]; g_spu_spin_polls += lp->spin[i]; }
