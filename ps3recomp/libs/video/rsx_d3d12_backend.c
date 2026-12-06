@@ -307,12 +307,14 @@ static void srv_alias_note(u32 bucket, SRVAliasEntry ent, int assoc)
 static u64 srv_alias_hash(const D3D12DrawRecord* dr)
 {
     u64 h = 1469598103934665603ull;
-    u32 mask = dr->fp_meta_valid ? dr->fp_tex_mask : 0xFFFFu;
+    const u32 mask = dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
     h ^= mask; h *= 1099511628211ull;
-    for (u32 u = 0; u < RSX_D3D_TEX_UNITS; u++) if (mask & (1u << u)) {
+    for (u32 m = mask; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
         const u32* p = (const u32*)&dr->tex[u];
         for (size_t i = 0; i < sizeof dr->tex[u] / sizeof *p; i++) { h ^= p[i]; h *= 1099511628211ull; }
     }
+    h ^= dr->zeta_off; h *= 1099511628211ull;
     h ^= dr->rt_off; h *= 1099511628211ull;
     h ^= dr->disp_off; h *= 1099511628211ull;
     for (int i = 0; i < 3; i++) { h ^= dr->rt_mrt[i]; h *= 1099511628211ull; }
@@ -321,11 +323,13 @@ static u64 srv_alias_hash(const D3D12DrawRecord* dr)
 
 static int srv_alias_same(const D3D12DrawRecord* a, const D3D12DrawRecord* b)
 {
-    u32 am = a->fp_meta_valid ? a->fp_tex_mask : 0xFFFFu;
-    u32 bm = b->fp_meta_valid ? b->fp_tex_mask : 0xFFFFu;
-    if (am != bm) return 0;
-    for (u32 u = 0; u < RSX_D3D_TEX_UNITS; u++)
-        if ((am & (1u << u)) && memcmp(&a->tex[u], &b->tex[u], sizeof a->tex[u])) return 0;
+    const u32 am = a->fp_meta_valid ? (a->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
+    const u32 bm = b->fp_meta_valid ? (b->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
+    if (am != bm || a->zeta_off != b->zeta_off) return 0;
+    for (u32 m = am; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
+        if (memcmp(&a->tex[u], &b->tex[u], sizeof a->tex[u])) return 0;
+    }
     return a->rt_off == b->rt_off && a->disp_off == b->disp_off &&
            a->rt_mrt[0] == b->rt_mrt[0] && a->rt_mrt[1] == b->rt_mrt[1] &&
            a->rt_mrt[2] == b->rt_mrt[2];
@@ -5939,9 +5943,9 @@ static u32 tcs_scan_publish(const D3D12DrawRecord* draws, u32 count, u32 g, u32 
          * Compute it lazily, then avoid rescanning all 16 texture records for
          * every populated unit during the checksum prepass. */
         u32 cube_mask = 0; int cube_mask_valid = 0;
-        for (int u = 0; u < RSX_D3D_TEX_UNITS; u++) {
+        for (u32 um = dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu; um; um &= um - 1u) {
+            const int u = (int)__builtin_ctz(um);
             if (!dr->tex[u].set || !dr->tex[u].off) continue;
-            if (dr->fp_meta_valid && !(dr->fp_tex_mask & (1u << u))) continue;
             const u32 fmt = dr->tex[u].fmt, bf = fmt & 0x9F, w = dr->tex[u].w, h = dr->tex[u].h;
             if (!(bf == 0x81 || bf == 0x85 || bf == 0x8B || (bf >= 0x86 && bf <= 0x88)) || !w || !h) continue;
             if (!cube_mask_valid) { cube_mask = dr_cube_mask(dr); cube_mask_valid = 1; }
@@ -7988,11 +7992,16 @@ static void flush_graveyard_upto(int mark)
  * before this frame redraws its surface reads last frame's alias). */
 static struct { u32 off; int slot; } s_rt_latest[64];
 static int s_rt_latest_n = 0;
-static void rt_latest_set(u32 off, int slot)
+static int rt_latest_set(u32 off, int slot)
 {
-    if (!off || slot < 0) return;
-    for (int i = 0; i < s_rt_latest_n; i++) if (s_rt_latest[i].off == off) { s_rt_latest[i].slot = slot; return; }
-    if (s_rt_latest_n < 64) { s_rt_latest[s_rt_latest_n].off = off; s_rt_latest[s_rt_latest_n].slot = slot; s_rt_latest_n++; }
+    if (!off || slot < 0) return 0;
+    for (int i = 0; i < s_rt_latest_n; i++) if (s_rt_latest[i].off == off) {
+        if (s_rt_latest[i].slot == slot) return 0;
+        s_rt_latest[i].slot = slot;
+        return 1;
+    }
+    if (s_rt_latest_n < 64) { s_rt_latest[s_rt_latest_n].off = off; s_rt_latest[s_rt_latest_n].slot = slot; s_rt_latest_n++; return 1; }
+    return 0;
 }
 static int off_rt_find(u32 off);
 static int off_rt_latest(u32 off)
@@ -8218,8 +8227,13 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
         sv.TextureCube.MostDetailedMip = 0;
         sv.TextureCube.ResourceMinLODClamp = 0.0f;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    RSX_D3D12_CPU_HEAP_START(s_d3d.srv_heap)(s_d3d.srv_heap, &h);
+    static ID3D12DescriptorHeap* s_srv_heap_cached = NULL;
+    static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_heap_base = {0};
+    if (s_srv_heap_cached != s_d3d.srv_heap) {
+        RSX_D3D12_CPU_HEAP_START(s_d3d.srv_heap)(s_d3d.srv_heap, &s_srv_heap_base);
+        s_srv_heap_cached = s_d3d.srv_heap;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h = s_srv_heap_base;
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
 }
@@ -10009,8 +10023,11 @@ static void render_frame_exec(void)
         D3D12DrawRecord* dr = &s_rf_draws[_d];
         if (!dr->is_vp || dr->is_clear) {
             /* A clear of an alias also makes it the offset's current surface. */
-            if (dr->is_vp) { rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot);
-                             for (int _m = 0; _m < 3; _m++) rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m]); }
+            if (dr->is_vp) {
+                int _rt_chg = rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot);
+                for (int _m = 0; _m < 3; _m++) _rt_chg |= rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m]);
+                if (_rt_chg) srv_alias_barrier();
+            }
             continue;
         }
         /* Debug: RTT_VIEWRT=<hex raw offset> makes display draws sample that
@@ -10115,6 +10132,8 @@ static void render_frame_exec(void)
                     /* Verify the full key: hash collisions are never accepted. */
                     if (srv_alias_same(sp, dr)) {
                         for (int _u = 0; _u < RSX_D3D_TEX_UNITS; _u++) dr->tex_rt[_u] = -1;
+                        dr->shkey = sp->shkey;
+                        for (int _u = 0; _u < 4; _u++) dr->shz[_u] = sp->shz[_u];
                         dr->srv_src = sp->srv_src;
                         _aliased = 1; _srv_aliased++;
                         if (_sf_telem) { if (_way == 0) s_srv_assoc_way0++; else s_srv_assoc_extra++; }
@@ -10133,11 +10152,8 @@ static void render_frame_exec(void)
             u32 wslot = s_dsrv_base + _d * RSX_D3D_TEX_UNITS + (u32)_u;   /* v225A RF_EARLY halves */
             dr->tex_rt[_u] = -1;
             /* Stale RSX bindings are not dependencies of this fragment shader.
-             * In particular they must not create depth conversions or shadow keys. */
+             * Skip unused slots completely instead of issuing NULL CreateShaderResourceView calls. */
             if (dr->fp_meta_valid && !(dr->fp_tex_mask & (1u << _u))) {
-                srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
-                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                             (int)((_cube_mask >> _u) & 1u));
                 continue;
             }
             /* v34 SHADOWS: depth-format sampler (0x90-0x93) on a zeta surface of the same
@@ -10364,15 +10380,13 @@ static void render_frame_exec(void)
             srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                          D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, _decl_cube);
         }
-        if (!_aliased) {   /* v57: cache plain windows; unsafe windows end the reusable run. */
-            int _plain = (dr->zsamp_zs < 0 && dr->shkey == 0);
+        if (!_aliased) {   /* v57+: cache non-RT windows (including shadow-receiving draws whose zeta_off is in the key). */
+            int _plain = (dr->zsamp_zs < 0);
             for (int _u = 0; _plain && _u < RSX_D3D_TEX_UNITS; _u++) if (dr->tex_rt[_u] >= 0) _plain = 0;
             if (_plain && _srv_alias) {
                 SRVAliasEntry ent;
                 ent.hash = _srv_hash; ent.draw = _d; ent.generation = s_srv_alias_generation;
                 srv_alias_note((u32)_srv_hash & (SRV_ALIAS_CACHE - 1u), ent, _srv_assoc);
-            } else if (!_plain) {
-                srv_alias_barrier();
             }
         }
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
@@ -10391,14 +10405,20 @@ static void render_frame_exec(void)
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
         /* This draw's targets are now the newest surface at their offsets:
          * later draws sampling those offsets read THIS alias. */
-        rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot);
-        for (int _m = 0; _m < 3; _m++) rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m]);
+        int _rt_chg = rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot);
+        for (int _m = 0; _m < 3; _m++) _rt_chg |= rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m]);
         if (dr->cmask & 0xFu) {   /* v73c */
-            if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS) s_d3d.off_rt[dr->rt_slot].cwritten = 1;
+            if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS) {
+                if (!s_d3d.off_rt[dr->rt_slot].cwritten) _rt_chg = 1;
+                s_d3d.off_rt[dr->rt_slot].cwritten = 1;
+            }
             for (int _m = 0; _m < 3; _m++)
-                if (dr->rt_mrt[_m] && dr->mrt_slot[_m] >= 0 && dr->mrt_slot[_m] < MAX_OFF_RTS)
+                if (dr->rt_mrt[_m] && dr->mrt_slot[_m] >= 0 && dr->mrt_slot[_m] < MAX_OFF_RTS) {
+                    if (!s_d3d.off_rt[dr->mrt_slot[_m]].cwritten) _rt_chg = 1;
                     s_d3d.off_rt[dr->mrt_slot[_m]].cwritten = 1;
+                }
         }
+        if (_rt_chg) srv_alias_barrier();
     }
 
     if (_sf_telem) { static u64 a = 0, f = 0; static u32 nfr = 0; a += _srv_aliased; f += _srv_filled;   /* v46 */
