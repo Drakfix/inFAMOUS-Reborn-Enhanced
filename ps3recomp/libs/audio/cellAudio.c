@@ -645,6 +645,7 @@ static int audio_block_empty(const float* src, u32 nfloats)
  * give-ups within 5 s (a producer that waits for +0 clears would stop dead) -> sentinel off for the session. */
 static int s_sent = -1;
 static int s_stall_run[CELL_AUDIO_PORT_MAX];
+static int s_consec_gu[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_stall, s_n_stall_giveup;
 static int audio_sent_on(void)
 {
@@ -654,7 +655,7 @@ static int audio_sent_on(void)
 static int audio_stall_max(void)
 {
     static int m = -1;
-    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 24; if (m < 0) m = 0; }
+    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 2; if (m < 0) m = 0; }
     return m;
 }
 static int audio_block_unwritten(const float* src, u32 nfloats)
@@ -673,6 +674,18 @@ static void audio_block_clear(float* src, u32 nfloats)
     if (audio_sent_on()) { u32* w = (u32*)src; for (u32 i = 0; i < nfloats; i++) w[i] = 0x80u; }
     else memset(src, 0, nfloats * sizeof(float));
 }
+/* Scan ahead in the port ring for the first slot already written by the producer.
+ * Returns distance d in [1, nblock-1] if found, else 0. */
+static u32 audio_find_ahead_ready(const AudioPortSlot* port, u32 block_idx, u32 nblock, u32 nch)
+{
+    const u32 nfloats = CELL_AUDIO_BLOCK_SAMPLES * nch;
+    for (u32 d = 1; d < nblock; d++) {
+        const u32 cand = (block_idx + d) % nblock;
+        const float* csrc = port->buffer + cand * nfloats;
+        if (!audio_block_unwritten(csrc, nfloats)) return d;
+    }
+    return 0;
+}
 
 static int audio_ports_late(void)
 {
@@ -683,8 +696,12 @@ static int audio_ports_late(void)
         if (!port->in_use || !port->running || !port->buffer || s_port_recent[p] <= 0) continue;
         u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
         if (!nblock) continue;
-        const float* src = port->buffer + audio_cons_block(port, nblock) * CELL_AUDIO_BLOCK_SAMPLES * nch;   /* v138 lag */
-        if (audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch)) late = 1;
+        const u32 block_idx = audio_cons_block(port, nblock);
+        const float* src = port->buffer + block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;   /* v138 lag */
+        if (audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch)) {
+            if (audio_sent_on() && audio_find_ahead_ready(port, block_idx, nblock, nch) > 0) continue;
+            late = 1;
+        }
     }
     mutex_unlock(&s_audio_mutex);
     return late;
@@ -748,18 +765,47 @@ static void audio_mix_one_block(void)
         u32 block_idx = audio_cons_block(port, nblock);   /* v138: read_index % nblock unless ABX 0x20 lag */
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
-        const int blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);   /* v145 PLC */
-        const int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
+        int blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);   /* v145 PLC */
+        int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
         int stall = 0;
         if (hole && audio_sent_on()) {
-            if (s_stall_run[p] < audio_stall_max()) { stall = 1; s_stall_run[p]++; s_n_stall++; }
-            else {
-                static unsigned long long s_gu_t0; static int s_gu_n;
-                const unsigned long long now = (unsigned long long)time(NULL);
-                if (now - s_gu_t0 > 5) { s_gu_t0 = now; s_gu_n = 0; }
-                s_stall_run[p] = 0; s_port_recent[p] = 0; s_n_stall_giveup++;
-                fprintf(stderr, "[audio] v145 port %d: producer silent for %d blocks -> advancing\n", p, audio_stall_max());
-                if (++s_gu_n >= 3) {
+            const u32 ahead_d = audio_find_ahead_ready(port, block_idx, nblock, nch);
+            if (ahead_d > 0) {
+                port->read_index += ahead_d;
+                if (port->read_idx_addr)
+                    vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
+                block_idx = audio_cons_block(port, nblock);
+                block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+                src = port->buffer + block_offset;
+                blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
+                hole = 0;
+                s_stall_run[p] = 0;
+                if (!blk_empty) s_consec_gu[p] = 0;
+                static int s_resync_logs = 0;
+                if (s_resync_logs < 20) {
+                    s_resync_logs++;
+                    fprintf(stderr, "[audio] ahead-resync port %d: skipped %u unwritten slot(s) -> blk %u\n",
+                            p, ahead_d, block_idx);
+                }
+            } else if (audio_stall_max() > 0 && s_stall_run[p] < audio_stall_max()) {
+                stall = 1; s_stall_run[p]++; s_n_stall++;
+            } else {
+                stall = 0; s_stall_run[p] = 0; s_n_stall_giveup++;
+                {
+                    static int s_gu_logs = 0;
+                    if (s_gu_logs < 20) {
+                        s_gu_logs++;
+                        char map[36]; u32 b;
+                        for (b = 0; b < nblock && b < 32; b++) {
+                            const float* bp = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * nch;
+                            map[b] = audio_block_unwritten(bp, CELL_AUDIO_BLOCK_SAMPLES * nch) ? '.' : '#';
+                        }
+                        map[b] = 0;
+                        fprintf(stderr, "[audio] v145 port %d: stalled %d blocks (blk=%u ring=[%s]) -> advancing\n",
+                                p, audio_stall_max(), block_idx, map);
+                    }
+                }
+                if (++s_consec_gu[p] >= 32) {
                     s_sent = 0;
                     for (int q = 0; q < CELL_AUDIO_PORT_MAX; q++) {
                         AudioPortSlot* pq = &s_ports[q];
@@ -768,10 +814,13 @@ static void audio_mix_one_block(void)
                         const u32 nw = (u32)pq->param.nBlock * CELL_AUDIO_BLOCK_SAMPLES * (u32)pq->param.nChannel;
                         for (u32 i = 0; i < nw; i++) if (w[i] == 0x80u) w[i] = 0;
                     }
-                    fprintf(stderr, "[audio] v145 sentinel OFF (3 producer give-ups in 5 s)\n");
+                    fprintf(stderr, "[audio] v145 sentinel OFF (32 consecutive producer give-ups)\n");
                 }
             }
-        } else if (!hole) s_stall_run[p] = 0;
+        } else if (!hole) {
+            s_stall_run[p] = 0;
+            if (!blk_empty) s_consec_gu[p] = 0;
+        }
 
         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
          * vs which block the read cursor is on -- distinguishes "writer never
