@@ -1108,6 +1108,8 @@ static int shadow_skip_draw(const rsx_state* st)
  * the frame limiter -- until the next vblank on every present (up to ~16 ms of a
  * ~110 ms frame). Flip-model windowed present with interval 0 does not tear (DWM). */
 volatile int g_win_fullscreen = 0;   /* v194: F11 state, for the settings menu */
+volatile int g_rsx_fg_active = 0;
+volatile int g_rsx_fg_running = 0;
 static int s_tearing_ok = 0;   /* v209 */
 static UINT present_sync_interval(void)
 {
@@ -5837,7 +5839,7 @@ static u32 s_tcs_kgen = 0, s_tcs_kstamp = 0, s_tcs_kn = 0;   /* open early gener
 static unsigned long long s_tcs_kt0 = 0;
 static int tcs_early_on(void)
 {
-    if (s_tcs_early < 0) { const char* e = getenv("TEXCS_EARLY"); s_tcs_early = (e && *e == '0') ? 0 : 1;
+    if (s_tcs_early < 0) { const char* e = getenv("TEXCS_EARLY"); s_tcs_early = (e && *e == '1') ? 1 : 0;
         fprintf(stderr, "[TEXCS] v228 early kick before the GPU wait: %s (TEXCS_EARLY)%c", s_tcs_early ? "ON" : "off", 10); }
     return s_tcs_early;
 }
@@ -5955,14 +5957,16 @@ static void tcs_report(unsigned long long dt, u32 n)
 {
     s_tcs_frames++; s_tcs_jobs += n; s_tcs_tsc += dt;
     if (s_tcs_frames >= 600) {
-        static double tpms = 0.0;
-        if (tpms == 0.0) { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
-            const unsigned long long c0 = hz_tsc(); Sleep(2); const unsigned long long c1 = hz_tsc(); QueryPerformanceCounter(&q1);
-            tpms = (double)(c1 - c0) / ((double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart); }
-        fprintf(stderr, "[TEXCS] last %llu frames: %.0f checksums/frame (%.0f%% by workers), %.0f taken/frame, phase %.2f ms/frame, %llu serial frames (worker still in)%c",
-                (unsigned long long)s_tcs_frames, (double)s_tcs_jobs / s_tcs_frames,
-                s_tcs_jobs ? 100.0 * (double)s_tcs_byw / (double)s_tcs_jobs : 0.0, (double)s_tcs_take / s_tcs_frames,
-                tpms > 0.0 ? (double)s_tcs_tsc / tpms / (double)s_tcs_frames : 0.0, (unsigned long long)s_tcs_skip_in, 10);
+        if (ps3_telem_enabled()) {
+            static double tpms = 0.0;
+            if (tpms == 0.0) { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+                const unsigned long long c0 = hz_tsc(); Sleep(2); const unsigned long long c1 = hz_tsc(); QueryPerformanceCounter(&q1);
+                tpms = (double)(c1 - c0) / ((double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart); }
+            fprintf(stderr, "[TEXCS] last %llu frames: %.0f checksums/frame (%.0f%% by workers), %.0f taken/frame, phase %.2f ms/frame, %llu serial frames (worker still in)%c",
+                    (unsigned long long)s_tcs_frames, (double)s_tcs_jobs / s_tcs_frames,
+                    s_tcs_jobs ? 100.0 * (double)s_tcs_byw / (double)s_tcs_jobs : 0.0, (double)s_tcs_take / s_tcs_frames,
+                    tpms > 0.0 ? (double)s_tcs_tsc / tpms / (double)s_tcs_frames : 0.0, (unsigned long long)s_tcs_skip_in, 10);
+        }
         s_tcs_frames = s_tcs_jobs = s_tcs_byw = s_tcs_take = s_tcs_skip_in = s_tcs_tsc = 0;
     }
 }
@@ -6212,7 +6216,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
          * TEX_COLD_REUSE=0 or the configurable A/B bit restores the old
          * empty-first rule.  0x800000 is available in the traversal route
          * (ANIM_LOD=1; DRW and V221A_PLACE are not using it). */
-        static int cold_n = -1; static u32 cold_bit = 0x800000u;
+        static int cold_n = -1; static u32 cold_bit = 0u;
         if (cold_n < 0) {
             const char* e = getenv("TEX_COLD_REUSE");
             /* Treat the normal boolean spelling as "enabled with the safe
@@ -7135,16 +7139,10 @@ static void lodtab_tick(void)
         fprintf(stderr, "[LODX] draw-distance table at 0x%08X: 400 750 1500 3500 6000 12000 -> x%.2f%c", ea, k, 10);
     }
     const int want = g_lodx_f5_off ? 0 : 1;
-    extern volatile float g_v237_lodf;
-    float lf = g_v237_lodf;
-    if (lf > 0.05f && lf < 0.999f) lf = (float)((int)(lf * 50.0f + 0.5f)) * 0.02f;
-    else lf = 1.0f;
-    float keff = k * lf;
-    if (k >= 1.0f && keff < 1.0f) keff = 1.0f;
     /* re-assert every frame if someone rewrote it (cheap: 6 words) */
     for (int i = 1; i <= 6; i++) {
         float o; memcpy(&o, &sig[i], 4);
-        float v = want ? o * keff * (s_lcs_n ? s_lcs[s_lcs_set & 7][i - 1] : 1.0f) : o;
+        float v = want ? o * k * (s_lcs_n ? s_lcs[s_lcs_set & 7][i - 1] : 1.0f) : o;
         if (lod_f(ea + 4u * i) != v) lod_wf(ea + 4u * i, v);
     }
     if (want != state) { state = want; fprintf(stderr, "[LODX] draw-distance table %s%c", want ? "SCALED" : "original", 10); }
@@ -11768,16 +11766,22 @@ skip_dump_consider: ;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
             extern char g_rsx_title_base[128];
             char tb[256];
+            const double rfps = s_tframes * 1000.0 / (double)(tnow - s_tt0);
+            char fpss[64];
+            if (g_rsx_fg_running)
+                snprintf(fpss, sizeof(fpss), "%.2f (FG %.0f)", rfps, rfps * 2.0);
+            else
+                snprintf(fpss, sizeof(fpss), "%.2f", rfps);
             /* v228: show the size actually rendered (RES_SCALE backbuffer), not the guest's 1280x720 */
             if (s_bbw && (s_bbw != s_d3d.width || s_bbh != s_d3d.height))
-                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u (game %ux%u)",
+                snprintf(tb, sizeof(tb), "%s | FPS: %s | draws: %u | %ux%u (game %ux%u)",
                          g_rsx_title_base,
-                         s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                         fpss,
                          s_dbg_last_draws, BBW, BBH, s_d3d.width, s_d3d.height);
             else
-                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
+                snprintf(tb, sizeof(tb), "%s | FPS: %s | draws: %u | %ux%u",
                          g_rsx_title_base,
-                         s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                         fpss,
                          s_dbg_last_draws, s_d3d.width, s_d3d.height);
             rf_set_title(tb);   /* v59: applied on the window thread */
             s_tframes = 0;
@@ -14373,7 +14377,7 @@ static inline int swd_on(void)
         { const char* v = getenv("VC_SWD_VERIFY"); if (v && atoi(v) >= 1) s_swd_ver = atoi(v); }
         { const char* ph = getenv("VC_SWD_PHASE"); if (ph && *ph) s_swd_phase = atoi(ph) & 1; }   /* v243C */
         (void)vc_fk_active();   /* allocates the identity memo */
-        if ((!e || *e != '0') && s_vc_fk) {   /* enhanced: default ON (VC_SWD=0 off) */
+        if (e && *e == '1' && s_vc_fk) {   /* opt-in (prefer VC_WW exact write-watch) */
             u32* g = (u32*)calloc(1u << 20, sizeof(u32));
             if (g) { extern void (*g_vc_put_note)(u32 ea, u32 size);
                      s_swd_gen = g; MemoryBarrier(); g_vc_put_note = rsx_vc_note_spu_put; }
@@ -14469,7 +14473,7 @@ static int ww_active(void)
     if (__builtin_expect(s_ww_on < 0, 0)) {
         s_ww_on = 0;
         const char* e = getenv("VC_WW");
-        if (e && *e == '1') {
+        if (!e || *e != '0') {
             extern uint8_t* vm_base;
             s_ww_gen = (u32*)calloc(1u << 20, sizeof(u32));
             s_ww_buf = (ULONG_PTR*)malloc(WW_BUFN * sizeof(ULONG_PTR));
@@ -15272,7 +15276,7 @@ static int drw_active(void)
         { const char* b = getenv("DRW_BIT"); if (b && *b) s_drw_bit = (int)strtoul(b, NULL, 16); }
         { const char* ph = getenv("DRW_PHASE"); if (ph && *ph) s_drw_phase = atoi(ph) & 1; }   /* v243C */
         const int sw = swd_on();
-        if ((!e || *e != '0') && sw && !vcw_active()) {
+        if (e && *e == '1' && sw && !vcw_active()) {
             s_drw = (DrwEnt*)calloc(DRW_N, sizeof(DrwEnt));
             s_drwr = (DrwRun*)calloc(DRWR_N, sizeof(DrwRun));
             if (s_drw && s_drwr) s_drw_on = 1;

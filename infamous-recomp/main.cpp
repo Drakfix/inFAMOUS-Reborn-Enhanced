@@ -564,7 +564,7 @@ static bool alloc_guest_vm(void)
     /* v219 VC_WW=1: write-watched reservation (GetWriteWatch = which pages anybody wrote; hardware dirty bits,
      * no cost on ordinary writes) so the RSX vertex cache can skip re-hashing unchanged meshes. */
     { const char* ww = getenv("VC_WW");
-      const DWORD wwf = (ww && *ww == '1') ? MEM_WRITE_WATCH : 0;
+      const DWORD wwf = (!ww || *ww != '0') ? MEM_WRITE_WATCH : 0;
       { const char* lpe = getenv("PS3_LARGE_PAGES");   /* v221B (default off) */
         if (lpe && !strcmp(lpe, "grant")) lp_grant();
         else if (lpe && *lpe && *lpe != '0') {

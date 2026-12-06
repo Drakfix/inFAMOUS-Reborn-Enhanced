@@ -46,6 +46,9 @@
 extern "C" {
 #endif
 
+extern volatile int g_rsx_fg_active;
+extern volatile int g_rsx_fg_running;
+
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;

@@ -17,6 +17,9 @@ static inline bool icp_f7_down() { return false; }
 
 extern "C" uint8_t* vm_base;
 extern "C" volatile int g_ui_fps_cap;   // v194 settings menu (rsx_ui_overlay.c): -2 unset, 0 off, else fps
+extern "C" volatile int g_set_vsync;
+extern "C" volatile int g_rsx_fg_active;
+extern "C" int infamous_display_refresh_hz(void);
 extern "C" void (*volatile g_ps3_fz_title_dump)(const char*);
 // SPU coherency bitmap (spu_coherency.c). A marked 128-byte line makes the lifted
 // code's inline stores fall back to vm_write32, the only place the observer runs.
@@ -92,6 +95,7 @@ static bool sim_on = false;
 static bool cap_key = false, cap_active = true;   // v150: INFAMOUS_FPS_CAP_KEY=1 -> F7 toggles the cap live
 static void cap_pace_inner()
 {
+    int target_fps = 0;
     {   // v194: the settings menu's Frame Rate Limit wins over F7 / the launcher
         const int uc = g_ui_fps_cap;
         static int cur = -3;
@@ -99,7 +103,8 @@ static void cap_pace_inner()
             if (uc == 0) { cur = 0; return; }
             if (uc != cur) { cur = uc; cap_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / uc));
                              cap_next = Clock::time_point{}; std::fprintf(stderr, "[FPSCAP] v194 settings: %d fps cap\n", uc); }
-            goto paced;
+            target_fps = uc;
+            goto check_vsync;
         }
     }
     if (cap_key) {
@@ -112,25 +117,42 @@ static void cap_pace_inner()
         was = down;
         if (!cap_active) return;
     }
-paced:
-    const Clock::time_point now = Clock::now();
-    if (cap_win == Clock::time_point{}) cap_win = now;
-    if (cap_next == Clock::time_point{} || now > cap_next + 2 * cap_period) cap_next = now;   // first frame / after a hitch: resync
-    else if (now < cap_next) {
-        const Clock::duration rem = cap_next - now;
-        if (rem > std::chrono::microseconds(1500)) std::this_thread::sleep_for(rem - std::chrono::microseconds(1500));
-        while (Clock::now() < cap_next) std::this_thread::yield();
-        cap_slept_frames++; cap_slept_ms += std::chrono::duration<double, std::milli>(rem).count();
+    if (cap_period.count() > 0)
+        target_fps = (int)(1.0 / std::chrono::duration<double>(cap_period).count() + 0.5);
+check_vsync:
+    {
+        int vs = g_set_vsync;
+        if (vs < 0) { static int ev = -1; if (ev < 0) { const char* p = std::getenv("PRESENT_VSYNC"); ev = (p && *p == '1') ? 1 : 0; } vs = ev; }
+        if (vs > 0 && !g_rsx_fg_active && target_fps > 0) {
+            const int hz = infamous_display_refresh_hz();
+            if (hz > 0 && hz <= target_fps + 2) { cap_next = Clock::time_point{}; return; }
+        }
     }
-    cap_next += cap_period;
-    cap_frames++;
-    const Clock::time_point t = Clock::now();
-    if (t - cap_win >= std::chrono::seconds(10)) {
-        const double s = std::chrono::duration<double>(t - cap_win).count();
-        std::fprintf(stderr, "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait\n", cap_frames / s,
-                     1.0 / std::chrono::duration<double>(cap_period).count(), cap_slept_frames, cap_frames,
-                     cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0);
-        cap_win = t; cap_frames = cap_slept_frames = 0; cap_slept_ms = 0;
+    {
+        const Clock::time_point now = Clock::now();
+        if (cap_win == Clock::time_point{}) cap_win = now;
+        if (cap_next == Clock::time_point{} || now >= cap_next) {
+            cap_next = now + cap_period;
+        } else {
+            const Clock::duration rem = cap_next - now;
+            if (rem > std::chrono::microseconds(2200)) std::this_thread::sleep_for(rem - std::chrono::microseconds(2200));
+            while (Clock::now() < cap_next) std::this_thread::yield();
+            cap_slept_frames++; cap_slept_ms += std::chrono::duration<double, std::milli>(rem).count();
+            cap_next += cap_period;
+        }
+        cap_frames++;
+        const Clock::time_point t = Clock::now();
+        if (t - cap_win >= std::chrono::seconds(10)) {
+            static int telem = -1;
+            if (telem < 0) { const char* p = std::getenv("PS3_TELEM"); telem = (p && *p == '1') ? 1 : 0; }
+            if (sim_on || telem) {
+                const double s = std::chrono::duration<double>(t - cap_win).count();
+                std::fprintf(stderr, "[FPSCAP] v148 10s: %.2f fps (cap %.1f), %u of %u frames waited, %.2f ms avg wait\n", cap_frames / s,
+                             1.0 / std::chrono::duration<double>(cap_period).count(), cap_slept_frames, cap_frames,
+                             cap_slept_frames ? cap_slept_ms / cap_slept_frames : 0.0);
+            }
+            cap_win = t; cap_frames = cap_slept_frames = 0; cap_slept_ms = 0;
+        }
     }
 }
 // v237B ADAPT_LOD (default 0 = off): ADAPTIVE draw distance. Measures the game's frame WORK time at the per-frame clock
@@ -162,8 +184,8 @@ static void init()
     const double mins = envd("ADAPT_LOD_MIN", 1.0);
     fmin = (float)(mins / kscale);
     if (!(fmin > 0.05f) || fmin >= 1.f) { on = 0; std::fprintf(stderr, "[LODADAPT] v237B off: LOD_CLASS_SCALE %.2f <= ADAPT_LOD_MIN %.2f\n", kscale, mins); return; }
-    const double lf = envd("ADAPT_LOD_LO_FPS", 58.0), hf = envd("ADAPT_LOD_HI_FPS", 64.0);
-    hi_ms = 1000.0 / (lf > 5 ? lf : 58.0); lo_ms = 1000.0 / (hf > lf ? hf : lf + 1.0);
+    const double lf = envd("ADAPT_LOD_LO_FPS", 42.0), hf = envd("ADAPT_LOD_HI_FPS", 50.0);
+    hi_ms = 1000.0 / (lf > 5 ? lf : 42.0); lo_ms = 1000.0 / (hf > lf ? hf : lf + 1.0);
     const double sec = envd("ADAPT_LOD_SEC", 2.0); sweep_ms = (sec > 0.1 ? sec : 2.0) * 1000.0;
     const double tau = envd("ADAPT_LOD_TAU", 30.0); alpha = 1.0 / (tau >= 1.0 ? tau : 1.0);
     const char* p = std::getenv("ADAPT_LOD_PHASE"); phase = (p && (*p == '0' || *p == '1')) ? *p - '0' : -1;
@@ -227,11 +249,19 @@ static void init()
       if (k && *k == '1') { cap_key = true; cap_active = false; if (!(cap_fps >= 5.0 && cap_fps <= 240.0)) cap_fps = 30.0;
                             std::fprintf(stderr, "[FPSCAP] v150 F7 toggles a %.0f fps cap (starts OFF)\n", cap_fps); } }
     sim_on = e && !std::strcmp(e, "1");
-    if (!sim_on && !(cap_fps >= 5.0 && cap_fps <= 240.0)) return;
     if (word(0x7840B8) != 0x76959C || word(0x7615A4) != base) {
-        std::fprintf(stderr, "[SIM-CLOCK] disabled: ELF clock layout differs from BCES00220\n");
+        if (sim_on || cap_fps >= 5.0)
+            std::fprintf(stderr, "[SIM-CLOCK] disabled: ELF clock layout differs from BCES00220\n");
         return;
     }
+    if (word(0x7615D4) == 0x008F8690u) {
+        const char* rt = std::getenv("INFAMOUS_REALTIME_DT");
+        if (!rt || *rt != '0') {
+            vm_base[0x008F8696u] = 1;
+            std::fprintf(stderr, "[SIM-CLOCK] realtime dt floor enabled (max_dt 1/15s instead of 1/30s slow-mo clamp; INFAMOUS_REALTIME_DT=0 restores)\n");
+        }
+    }
+    if (!sim_on && !(cap_fps >= 5.0 && cap_fps <= 240.0)) return;
     start = Clock::now();
     if (cap_fps >= 5.0 && cap_fps <= 240.0) {
         cap_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / cap_fps));

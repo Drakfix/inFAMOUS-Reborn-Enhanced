@@ -4055,13 +4055,13 @@ static DWORD WINAPI main_core_thread(LPVOID)
     }
     return 0;
 }
-static int mc_reserve_for_current_thread(const char* who, int abph, int abx);
+static int mc_reserve_for_current_thread(const char* who, int abph, int abx, int is_audio);
 static void ps3_main_core_start(void)
 {
     const char* e = getenv("PS3_MAIN_CORE");
     if (e && *e == '0') { fprintf(stderr, "[MAINCORE] off (PS3_MAIN_CORE=0)\n"); return; }
     { const char* a = getenv("PS3_MAIN_CORE_AB"); if (a && *a) s_mc_ab = atoi(a); }
-    if (mc_reserve_for_current_thread("the main guest thread", s_mc_ab, 0x4000000))   /* v219f: ABX 0x4000000 lifts it */
+    if (mc_reserve_for_current_thread("the main guest thread", s_mc_ab, 0x4000000, 0))   /* v219f: ABX 0x4000000 lifts it */
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_mc_main_h, THREAD_QUERY_INFORMATION, FALSE, 0);
 }
 /* v141 PS3_AUDIO_CORE (default 1; 0 = off; ignored while PS3_MAIN_CORE owns the reservation): the same physical-
@@ -4073,8 +4073,14 @@ extern "C" void ps3_audio_core_claim(void)
 {
     const char* e = getenv("PS3_AUDIO_CORE");
     if (e && *e == '0') { fprintf(stderr, "[MAINCORE] audio core off (PS3_AUDIO_CORE=0)\n"); return; }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    if (HMODULE av = LoadLibraryA("avrt.dll")) {
+        typedef HANDLE (WINAPI *AvSetFn)(LPCSTR, LPDWORD);
+        AvSetFn f = (AvSetFn)(void*)GetProcAddress(av, "AvSetMmThreadCharacteristicsA");
+        DWORD idx = 0; if (f) f("Pro Audio", &idx);
+    }
     /* v219f: several reservations can coexist now (was: skipped while PS3_MAIN_CORE held the only one) */
-    mc_reserve_for_current_thread("the audio mixer (SPURS inst1 kernel, w3)", 999, 0);   /* no A/B phase lifts it */
+    mc_reserve_for_current_thread("the audio mixer (SPURS inst1 kernel, w3)", 999, 0, 1);   /* no A/B phase lifts it */
 }
 /* v219f PS3_FIFO_CORE (default 0 until measured; 1 = on): a physical core of its own for the RSX FIFO thread.
  * b001/perf218: the main thread's frame-begin fence wait (15-34 % of it) is the FIFO thread still walking, and the
@@ -4084,7 +4090,7 @@ extern "C" void ps3_fifo_core_claim(void)
 {
     const char* e = getenv("PS3_FIFO_CORE");
     if (!e || *e != '1') { fprintf(stderr, "[MAINCORE] FIFO core off (PS3_FIFO_CORE=1 = reserve one)\n"); return; }
-    mc_reserve_for_current_thread("the RSX FIFO thread", 999, 0x2000000);
+    mc_reserve_for_current_thread("the RSX FIFO thread", 999, 0x2000000, 0);
 }
 /* v233C RF_CORE (default 0; 1 = on): the 4th reservation slot for the D3D12 render thread (RF_ASYNC). [REFPOLL]:
  * the main thread's frame-begin fence wait is ~75 % "FIFO thread waits for the render thread", and the render thread
@@ -4098,12 +4104,12 @@ extern "C" void ps3_render_core_claim(void)
     if (!e || *e != '1') { fprintf(stderr, "[MAINCORE] render core off (RF_CORE=1 = reserve one)\n"); return; }
     const char* p = getenv("RF_CORE_PHASE");
     const int par = (p && *p) ? (atoi(p) & 1) : -1;
-    if (mc_reserve_for_current_thread("the D3D12 render thread", 999, 0) && par >= 0) {
+    if (mc_reserve_for_current_thread("the D3D12 render thread", 999, 0, 0) && par >= 0) {
         s_mc_par[s_mc_n - 1] = par;
         fprintf(stderr, "[MAINCORE] v233C render core: A/B, reserved only in PS3_AB phases of parity %d (RF_CORE_PHASE)\n", par);
     }
 }
-static int mc_reserve_for_current_thread(const char* who, int abph, int abx)
+static int mc_reserve_for_current_thread(const char* who, int abph, int abx, int is_audio)
 {
     if (s_mc_n >= MC_N) return 0;
     typedef BOOL (WINAPI *GSCSI)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
@@ -4115,11 +4121,16 @@ static int mc_reserve_for_current_thread(const char* who, int abph, int abx)
      * fewer logical CPUs. In-run A/B, main-thread reservation lifted vs kept: 8 CPUs (b988) +3.1 fps (+6 %), lows +2.4/+2.2;
      * 12 CPUs (b989) +6.0 fps (+13 %), lows +6.8/+6.3; 16 CPUs (b991) +8.1 fps (+23 %), lows +5.3/+5.2 (the reserved
      * cores' SMT siblings idle while ~100 threads share the rest); 28 CPUs (b993) the reservation still WINS
-     * (+1.7 fps, lows +3.1/+2.5) -> unchanged on the 28-CPU PC. */
-    { static int s_minc = -1;
+     * (+1.7 fps, lows +3.1/+2.5) -> unchanged on the 28-CPU PC.
+     * The dedicated SPU audio mixer (inst1 w3) uses PS3_AUDIOCORE_MIN_CPUS (default 12) so 6-8 core / 12-16T CPUs
+     * still isolate its 1 physical core from SMT contention during explosion/particle bursts. */
+    { static int s_minc = -1, s_aud_minc = -1;
       if (s_minc < 0) { const char* e = getenv("PS3_MAINCORE_MIN_CPUS"); s_minc = (e && *e) ? atoi(e) : 20; if (s_minc < 0) s_minc = 0; }
+      if (s_aud_minc < 0) { const char* e = getenv("PS3_AUDIOCORE_MIN_CPUS"); s_aud_minc = (e && *e) ? atoi(e) : 12; if (s_aud_minc < 0) s_aud_minc = 0; }
+      const int min_need = is_audio ? s_aud_minc : s_minc;
+      const char* min_name = is_audio ? "PS3_AUDIOCORE_MIN_CPUS" : "PS3_MAINCORE_MIN_CPUS";
       const int ncpu = (int)__builtin_popcountll((unsigned long long)pm);
-      if (ncpu < s_minc) { fprintf(stderr, "[MAINCORE] v242B not used for %s: %d logical CPUs in the affinity < PS3_MAINCORE_MIN_CPUS %d\n", who, ncpu, s_minc); return 0; } }
+      if (ncpu < min_need) { fprintf(stderr, "[MAINCORE] v242B not used for %s: %d logical CPUs in the affinity < %s %d\n", who, ncpu, min_name, min_need); return 0; } }
     ULONG len = 0; gs(NULL, 0, &len, GetCurrentProcess(), 0);
     unsigned char* buf = (unsigned char*)malloc(len ? len : 1);
     if (!buf || !gs((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) { free(buf); fprintf(stderr, "[MAINCORE] unavailable\n"); return 0; }

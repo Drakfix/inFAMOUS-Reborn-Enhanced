@@ -507,6 +507,24 @@ volatile int g_ui_fps_cap = -2;      /* -2 not set (launcher F7 behaviour), 0 of
 volatile int g_ui_kbm_glyphs = -1;   /* -1 env, 0 controller, 1 auto, 2 keyboard/mouse -- rsx_d3d12_backend.c */
 volatile int g_ui_mouse_speed = 0;   /* 0 env, else px/s for a full stick -- cellPad.c */
 volatile int g_set_vsync = -1;       /* -1 env, 0/1 -- rsx_d3d12_backend.c present_sync_interval */
+int infamous_display_refresh_hz(void)
+{
+#ifdef _WIN32
+    static int s_hz = 0;
+    static ULONGLONG s_last = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (!s_hz || now - s_last >= 5000) {
+        DEVMODEA dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+        if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24)
+            s_hz = (int)dm.dmDisplayFrequency;
+        else if (!s_hz) s_hz = 60;
+        s_last = now;
+    }
+    return s_hz;
+#else
+    return 60;
+#endif
+}
 extern volatile int g_win_fullscreen;   /* rsx_d3d12_backend.c window proc (F11) */
 extern volatile int g_fs_cutscene_open; /* runtime/ppu/ppu_fs.cpp: story-cutscene movies open right now */
 int (*volatile g_uiov_paused_fn)(void) = 0;
@@ -539,7 +557,7 @@ static MItem s_mi[] = {
                                                      { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
 #endif
 #ifdef PS3RECOMP_FFX
-    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
+    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR 2x)" } },
 #endif
     /* v243K (from PR #25): game language (dialogue, subtitles, HUD); cellSysutil.c + infamous_lang.h read PS3_LANG */
     { "PS3_LANG",        "Language",           1, 12, { "english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t" },
@@ -613,7 +631,7 @@ static void menu_init(HWND hwnd)
         int k = mi_match(m, getenv(m->key));
         if (k < 0) {   /* not set: show the built-in default */
             if (!strcmp(m->key, "PAD_MOUSE_SPEED")) k = 2;
-            else if (!strcmp(m->key, "TEX_ANISO")) k = 0;
+            else if (!strcmp(m->key, "TEX_ANISO")) k = 4;
             else k = 0;
         }
         m->cur = m->saved = k;

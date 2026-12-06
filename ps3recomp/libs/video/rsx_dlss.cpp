@@ -115,6 +115,12 @@ void cfg_load()
         if ((e = getenv("FSR_VERSION")) && *e) { strncpy(g.fsr_ver, e, sizeof g.fsr_ver - 1); }
     }
     if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
+#ifdef PS3RECOMP_FFX
+    if (g.fg && !g.mode) {
+        g.mode = 1; g.backend = 1; g.up = 0;   /* FSR Native AA (100% render scale) supplies depth + MVs */
+        fprintf(stderr, "[FSR] FSR_FG=1 with Upscaling=Off -> auto-enabling FSR Native AA for depth and motion vectors%c", 10);
+    }
+#endif
 }
 
 /* ---------------------------------------------------------------- NGX state */
@@ -1315,7 +1321,7 @@ ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx)
  * their depth and motion vectors), and is off for menus, loading screens and videos. */
 void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
 {
-    if (!s_fg || !s_fg_swap) return;
+    if (!s_fg || !s_fg_swap) { g_rsx_fg_running = 0; return; }
     s_fg_frame++;
     const int on = ran && s_dz && s_mv;
     ffxConfigureDescFrameGeneration c = {};
@@ -1328,8 +1334,8 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
     c.generationRect.left = 0; c.generationRect.top = 0; c.generationRect.width = (int32_t)s_out_w; c.generationRect.height = (int32_t)s_out_h;
     c.frameID = s_fg_frame;
     ffxReturnCode_t r = p_ffxConfigure(&s_fg, &c.header);
-    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation configure failed (%u)%c", (unsigned)r, 10); return; }
-    if (!on) return;
+    if (r != FFX_API_RETURN_OK) { g_rsx_fg_running = 0; static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation configure failed (%u)%c", (unsigned)r, 10); return; }
+    if (!on) { g_rsx_fg_running = 0; return; }
 
     /* the generation inputs: this frame's depth and motion vectors (render size), jitter and camera */
     barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1358,7 +1364,8 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
         for (int i = 0; i < 3; i++) d.cameraPosition[i] = s_cam_pos[i];
     }
     r = p_ffxDispatch(&s_fg, &d.header);
-    if (r != FFX_API_RETURN_OK) { static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation prepare failed (%u)%c", (unsigned)r, 10); }
+    if (r != FFX_API_RETURN_OK) { g_rsx_fg_running = 0; static int n = 0; if (n++ < 5) fprintf(stderr, "[FSR] frame generation prepare failed (%u)%c", (unsigned)r, 10); return; }
+    g_rsx_fg_running = 1;
     { static int n = 0; if (n++ == 0) fprintf(stderr, "[FSR] frame generation running (%s, HUD-less image %s)%c", s_fg_provider, s_hudless_ok ? "yes" : "no", 10); }
 }
 } // namespace
@@ -1419,6 +1426,7 @@ extern "C" int rsx_dlss_wrap_swapchain(void** swap3, ID3D12CommandQueue* queue)
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     if (p_ffxQuery(&s_fg, &pv.header) == FFX_API_RETURN_OK && pv.versionName) s_fg_provider = pv.versionName;
+    g_rsx_fg_active = 1;
     fprintf(stderr, "[FSR] frame generation ready: provider %s, %ux%u output, render up to %ux%u%c", s_fg_provider, s_out_w, s_out_h,
             s_render_w, s_render_h, 10);
     return 1;
