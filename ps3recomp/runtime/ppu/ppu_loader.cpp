@@ -4122,11 +4122,11 @@ static int mc_reserve_for_current_thread(const char* who, int abph, int abx, int
      * 12 CPUs (b989) +6.0 fps (+13 %), lows +6.8/+6.3; 16 CPUs (b991) +8.1 fps (+23 %), lows +5.3/+5.2 (the reserved
      * cores' SMT siblings idle while ~100 threads share the rest); 28 CPUs (b993) the reservation still WINS
      * (+1.7 fps, lows +3.1/+2.5) -> unchanged on the 28-CPU PC.
-     * The dedicated SPU audio mixer (inst1 w3) uses PS3_AUDIOCORE_MIN_CPUS (default 12) so 6-8 core / 12-16T CPUs
-     * still isolate its 1 physical core from SMT contention during explosion/particle bursts. */
+     * The dedicated SPU audio mixer (inst1 w3) keeps PS3_AUDIOCORE_MIN_CPUS (default 20; override e.g. 12)
+     * so 8C/16T CPUs keep all 16 logical CPUs available while inst1 w3 still runs at TIME_CRITICAL + Pro Audio. */
     { static int s_minc = -1, s_aud_minc = -1;
       if (s_minc < 0) { const char* e = getenv("PS3_MAINCORE_MIN_CPUS"); s_minc = (e && *e) ? atoi(e) : 20; if (s_minc < 0) s_minc = 0; }
-      if (s_aud_minc < 0) { const char* e = getenv("PS3_AUDIOCORE_MIN_CPUS"); s_aud_minc = (e && *e) ? atoi(e) : 12; if (s_aud_minc < 0) s_aud_minc = 0; }
+      if (s_aud_minc < 0) { const char* e = getenv("PS3_AUDIOCORE_MIN_CPUS"); s_aud_minc = (e && *e) ? atoi(e) : 20; if (s_aud_minc < 0) s_aud_minc = 0; }
       const int min_need = is_audio ? s_aud_minc : s_minc;
       const char* min_name = is_audio ? "PS3_AUDIOCORE_MIN_CPUS" : "PS3_MAINCORE_MIN_CPUS";
       const int ncpu = (int)__builtin_popcountll((unsigned long long)pm);

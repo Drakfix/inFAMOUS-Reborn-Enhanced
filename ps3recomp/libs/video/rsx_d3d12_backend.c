@@ -14720,7 +14720,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
                 s_vc_ent[e2].last = s_frame_no;
                 if (vc_lru_exact()) { VcEnt* x = &s_vc_ent[e2]; if (s_vc_lru_head[x->cls] != e2) { vc_lru_unlink(e2); vc_lru_front(e2); } }
                 const u32 vb = s_vc_ht[sl].data / stride;
-                for (u32 j = 0; j < n; j++) ib[j] = vb + (L[j] - mn);
+                vc_ib_fill(ib, L, n, vb - mn);
                 *span_out = span;
                 s_vc_hits++; s_vc_hitv += span;
                 return 1;
@@ -15262,7 +15262,7 @@ typedef struct {
 #define DRWR_N (1u << 14)
 typedef struct { u64 id, ih; u32 nch, cap; u32* ends; } DrwRun;
 static DrwEnt* s_drw = NULL; static DrwRun* s_drwr = NULL;
-static int s_drw_on = -1, s_drw_chk = 0, s_drw_bit = 0x800000;
+static int s_drw_on = -1, s_drw_chk = 0, s_drw_bit = 0;
 static int s_drw_phase = -1;   /* v243C DRW_PHASE=0|1: DRW only on that PS3_AB phase parity (unset = every phase) */
 static int s_drw_runact = 0; static u64 s_drw_runih = 0;
 static u64 s_drw_try, s_drw_hit, s_drw_new, s_drw_ihm, s_drw_stale, s_drw_ver, s_drw_gone, s_drw_psm, s_drw_store, s_drw_nostore,
@@ -15276,13 +15276,15 @@ static int drw_active(void)
         { const char* b = getenv("DRW_BIT"); if (b && *b) s_drw_bit = (int)strtoul(b, NULL, 16); }
         { const char* ph = getenv("DRW_PHASE"); if (ph && *ph) s_drw_phase = atoi(ph) & 1; }   /* v243C */
         const int sw = swd_on();
-        if (e && *e == '1' && sw && !vcw_active()) {
+        const int ww = sw ? 0 : ww_active();
+        if ((!e || *e != '0') && (sw || ww) && !vcw_active()) {
             s_drw = (DrwEnt*)calloc(DRW_N, sizeof(DrwEnt));
             s_drwr = (DrwRun*)calloc(DRWR_N, sizeof(DrwRun));
             if (s_drw && s_drwr) s_drw_on = 1;
         }
-        fprintf(stderr, "[DRW] v223 per-draw replay memo: %s (DRW=1 + VC_SWD=1 = on, VC_ASYNC must be off; ABX 0x%X = off)%s%c",
-                s_drw_on ? "ON" : (e && *e == '1') ? (sw ? "OFF (VC_ASYNC is on / alloc failed)" : "OFF (needs VC_SWD=1)") : "off",
+        fprintf(stderr, "[DRW] v223 per-draw replay memo: %s (%s; DRW=0 off, VC_ASYNC must be off; ABX 0x%X = off)%s%c",
+                s_drw_on ? "ON" : (!e || *e != '0') ? ((sw || ww) ? "OFF (VC_ASYNC is on / alloc failed)" : "OFF (needs VC_WW=1 or VC_SWD=1)") : "off",
+                sw ? "VC_SWD" : (ww ? "VC_WW exact write-watch" : "none"),
                 (unsigned)s_drw_bit, s_drw_chk ? " -- DRW_CHECK=1 verifies every replay (slow)" : "", 10);
     }
     if (s_drw_phase >= 0) { extern volatile int g_ab_phase; if ((g_ab_phase & 1) != s_drw_phase) return 0; }   /* v243C */
@@ -15395,8 +15397,26 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u64* id_out, u64
     s_drw_try++;
     if (d->id != id || !d->ib) { s_drw_new++; return d; }
     if (d->ih != ih) { s_drw_ihm++; return d; }
-    if ((u32)(s_frame_no - d->hgen) >= (u32)s_swd_ver) { s_drw_ver++; return d; }
-    for (int r = 0; r < d->nr; r++) if (!swd_region_clean(d->lo[r], d->len[r], d->hgen)) { s_drw_stale++; return d; }
+    {
+        const int sw = swd_use();
+        const int ww = sw ? 0 : ww_active();
+        if (sw) {
+            if ((u32)(s_frame_no - d->hgen) >= (u32)s_swd_ver) { s_drw_ver++; return d; }
+            for (int r = 0; r < d->nr; r++) if (!swd_region_clean(d->lo[r], d->len[r], d->hgen)) { s_drw_stale++; return d; }
+        } else if (ww) {
+            int wwok = 0;
+            const LONG ep = s_ww_epoch;
+            if (s_ww_done == ep) wwok = 1;
+            else if (s_ww_async) { if (s_ww_req != ep) { s_ww_req = ep; SetEvent(s_ww_ev); } }
+            else { ww_poll(); wwok = 1; }
+            MemoryBarrier();
+            if (!wwok || d->hgen <= s_ww_all) { s_drw_stale++; return d; }
+            for (int r = 0; r < d->nr; r++) if (!ww_region_clean(d->lo[r], d->len[r], d->hgen)) { s_drw_stale++; return d; }
+        } else {
+            s_drw_stale++;
+            return d;
+        }
+    }
     if ((u32)d->e >= VC_ENTS) { s_drw_gone++; return d; }
     { const VcEnt* x = &s_vc_ent[d->e];
       if (!x->live || x->key != d->key || x->data != d->data) { s_drw_gone++; return d; } }
