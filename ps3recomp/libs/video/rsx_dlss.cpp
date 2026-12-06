@@ -215,7 +215,9 @@ struct Batch {
 };
 Batch s_rec, s_exec;
 float s_prev_cam[16]; int s_prev_cam_valid = 0;
-std::map<uint32_t, uint32_t> s_zeta_votes;
+struct ZetaVote { uint32_t off, n; };
+ZetaVote s_zeta_votes[16];
+int s_zeta_votes_n = 0;
 
 /* ---------------------------------------------------------------- camera (record side)
  * inFamous renders camera-relative. Its scene vertex programs compute
@@ -969,7 +971,11 @@ void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
     s_rec.qualifying++;
     s_rec.last_q = di->rec_index;
     s_rec.composite = 0xFFFFFFFFu;   /* the scene went on after a candidate */
-    s_zeta_votes[di->zeta_off]++;
+    {
+        int zi = 0;
+        for (; zi < s_zeta_votes_n; zi++) if (s_zeta_votes[zi].off == di->zeta_off) { s_zeta_votes[zi].n++; break; }
+        if (zi == s_zeta_votes_n && s_zeta_votes_n < 16) s_zeta_votes[s_zeta_votes_n++] = { di->zeta_off, 1u };
+    }
     if (rsx_dlss_active() && g.mv) cam_note(di);
 }
 
@@ -982,7 +988,7 @@ void rsx_dlss_handoff(int present)
     if (present && rsx_dlss_active() && g.mv) cam_finish(s_rec);
     s_exec = s_rec;
     uint32_t best = 0, bz = 0;
-    for (const auto& v : s_zeta_votes) if (v.second > best) { best = v.second; bz = v.first; }
+    for (int zi = 0; zi < s_zeta_votes_n; zi++) if (s_zeta_votes[zi].n > best) { best = s_zeta_votes[zi].n; bz = s_zeta_votes[zi].off; }
     s_exec.zeta = bz;
     if (rsx_dlss_active() && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
@@ -991,7 +997,7 @@ void rsx_dlss_handoff(int present)
     if (present) {
         s_rec_jidx++;
         s_rec = Batch();
-        s_zeta_votes.clear();
+        s_zeta_votes_n = 0;
     }
 }
 

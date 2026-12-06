@@ -5737,7 +5737,7 @@ static volatile LONG s_tcj_in[2] = { 0, 0 };     /* workers inside an array of t
 static u32 s_pcs_frame[VP_TEX_SLOTS], s_pcs_q[VP_TEX_SLOTS], s_pcs_off[VP_TEX_SLOTS], s_pcs_nb[VP_TEX_SLOTS],
            s_pcs_fs[VP_TEX_SLOTS], s_pcs_val[VP_TEX_SLOTS];
 static u8 s_pcs_dense[VP_TEX_SLOTS];
-static int s_tcs_cfg = -1, s_tcs_phase = -1, s_tcs_div = 1, s_tcs_nthr = 4;
+static int s_tcs_cfg = -1, s_tcs_phase = -1, s_tcs_div = 1, s_tcs_nthr = 3;
 static u64 s_tcs_frames, s_tcs_jobs, s_tcs_byw, s_tcs_take, s_tcs_skip_in, s_tcs_tsc;
 static u32 tcs_compute(const TexCsJob* j)
 {
@@ -5801,7 +5801,7 @@ static int tcs_on(void)
     extern volatile int g_ab_phase;
     if (s_tcs_cfg < 0) {
         const char* e = getenv("TEXCS"); const char* p = getenv("TEXCS_PHASE"); const char* t = getenv("TEXCS_THREADS");
-        s_tcs_cfg = (e && *e == '1') ? 1 : 0;
+        s_tcs_cfg = (e && *e == '0') ? 0 : 1;
         if (p && *p) s_tcs_phase = atoi(p) & 1;
         { const char* dv = getenv("TEXCS_PHASE_DIV"); if (dv && *dv) { s_tcs_div = atoi(dv); if (s_tcs_div < 1) s_tcs_div = 1; } }
         if (t && *t) { s_tcs_nthr = atoi(t); if (s_tcs_nthr < 0) s_tcs_nthr = 0; if (s_tcs_nthr > 16) s_tcs_nthr = 16; }
@@ -5837,7 +5837,7 @@ static u32 s_tcs_kgen = 0, s_tcs_kstamp = 0, s_tcs_kn = 0;   /* open early gener
 static unsigned long long s_tcs_kt0 = 0;
 static int tcs_early_on(void)
 {
-    if (s_tcs_early < 0) { const char* e = getenv("TEXCS_EARLY"); s_tcs_early = (e && *e == '1') ? 1 : 0;
+    if (s_tcs_early < 0) { const char* e = getenv("TEXCS_EARLY"); s_tcs_early = (e && *e == '0') ? 0 : 1;
         fprintf(stderr, "[TEXCS] v228 early kick before the GPU wait: %s (TEXCS_EARLY)%c", s_tcs_early ? "ON" : "off", 10); }
     return s_tcs_early;
 }
@@ -6028,7 +6028,7 @@ static void tex_decode_d(void* dst, u32 dst_pitch, const u8* src, u32 w, u32 h, 
     extern volatile int g_ab_phase;
     if (s_tfd_cfg < 0) {
         const char* e = getenv("TEX_FAST_DECODE"); const char* p = getenv("TEX_FAST_DECODE_PHASE");
-        s_tfd_cfg = (e && *e == '1') ? 1 : 0;
+        s_tfd_cfg = (e && *e == '0') ? 0 : 1;
         if (p && *p) s_tfd_phase = atoi(p) & 1;
         fprintf(stderr, "[TEX_FAST] v235D exact table-driven texture decode: %s (phase parity %d)%c", s_tfd_cfg ? "ON" : "off", s_tfd_phase, 10);
     }
@@ -6104,7 +6104,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * never Morton-swizzled on RSX). Row of blocks = (w/4)*blocksize. */
     u32 blkrow  = dxt ? tl.row_bytes : 0;
     u32 blkrows = dxt ? tl.rows      : 0;
-    const int bcdec = dxt && !cube && ((w & 3u) || (h & 3u));   /* enhanced: see bc_decode_rgba */
+    const int bcdec = dxt && ((w & 3u) || (h & 3u));   /* enhanced: see bc_decode_rgba */
     if (bcdec) dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     const u32 face_stride = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, 0) : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
@@ -7135,10 +7135,16 @@ static void lodtab_tick(void)
         fprintf(stderr, "[LODX] draw-distance table at 0x%08X: 400 750 1500 3500 6000 12000 -> x%.2f%c", ea, k, 10);
     }
     const int want = g_lodx_f5_off ? 0 : 1;
+    extern volatile float g_v237_lodf;
+    float lf = g_v237_lodf;
+    if (lf > 0.05f && lf < 0.999f) lf = (float)((int)(lf * 50.0f + 0.5f)) * 0.02f;
+    else lf = 1.0f;
+    float keff = k * lf;
+    if (k >= 1.0f && keff < 1.0f) keff = 1.0f;
     /* re-assert every frame if someone rewrote it (cheap: 6 words) */
     for (int i = 1; i <= 6; i++) {
         float o; memcpy(&o, &sig[i], 4);
-        float v = want ? o * k * (s_lcs_n ? s_lcs[s_lcs_set & 7][i - 1] : 1.0f) : o;
+        float v = want ? o * keff * (s_lcs_n ? s_lcs[s_lcs_set & 7][i - 1] : 1.0f) : o;
         if (lod_f(ea + 4u * i) != v) lod_wf(ea + 4u * i, v);
     }
     if (want != state) { state = want; fprintf(stderr, "[LODX] draw-distance table %s%c", want ? "SCALED" : "original", 10); }
@@ -14277,7 +14283,8 @@ static u64 s_vc_fk_fast, s_vc_fk_slow, s_vc_fk_bytes_saved;
 static inline int vc_fk_active(void)
 {
     if (__builtin_expect(s_vc_fk_on < 0, 0)) {
-        const char* e = getenv("VC_FASTKEY"); s_vc_fk_on = (e && *e == '1') ? 2 : (e && *e == '0') ? 0 : 1;
+        const char* e = getenv("VC_FASTKEY");
+        s_vc_fk_on = (e && *e == '0') ? 0 : (e && !_stricmp(e, "abx")) ? 1 : 2;
         { const char* v = getenv("VC_FK_VERIFY"); if (v && atoi(v) >= 1) s_vc_fk_ver = atoi(v); }
         if (s_vc_fk_on) s_vc_fk = (VcFk*)calloc(VC_FK_N, sizeof(VcFk));
         if (!s_vc_fk) s_vc_fk_on = 0;
@@ -14366,7 +14373,7 @@ static inline int swd_on(void)
         { const char* v = getenv("VC_SWD_VERIFY"); if (v && atoi(v) >= 1) s_swd_ver = atoi(v); }
         { const char* ph = getenv("VC_SWD_PHASE"); if (ph && *ph) s_swd_phase = atoi(ph) & 1; }   /* v243C */
         (void)vc_fk_active();   /* allocates the identity memo */
-        if ((e && *e == '1') && s_vc_fk) {   /* v220c: opt-in (b026c / b027: neutral) */
+        if ((!e || *e != '0') && s_vc_fk) {   /* enhanced: default ON (VC_SWD=0 off) */
             u32* g = (u32*)calloc(1u << 20, sizeof(u32));
             if (g) { extern void (*g_vc_put_note)(u32 ea, u32 size);
                      s_swd_gen = g; MemoryBarrier(); g_vc_put_note = rsx_vc_note_spu_put; }
@@ -15265,7 +15272,7 @@ static int drw_active(void)
         { const char* b = getenv("DRW_BIT"); if (b && *b) s_drw_bit = (int)strtoul(b, NULL, 16); }
         { const char* ph = getenv("DRW_PHASE"); if (ph && *ph) s_drw_phase = atoi(ph) & 1; }   /* v243C */
         const int sw = swd_on();
-        if (e && *e == '1' && sw && !vcw_active()) {
+        if ((!e || *e != '0') && sw && !vcw_active()) {
             s_drw = (DrwEnt*)calloc(DRW_N, sizeof(DrwEnt));
             s_drwr = (DrwRun*)calloc(DRWR_N, sizeof(DrwRun));
             if (s_drw && s_drwr) s_drw_on = 1;

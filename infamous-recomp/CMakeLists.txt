@@ -400,7 +400,7 @@ option(PORT_SPU_AVX2 "Compile lifted SPU code with AVX2/FMA/BMI2 (Haswell+)" ON)
 # gets the same AVX2/FMA/BMI2 codegen as the lifted SPU code when PORT_SPU_AVX2 is on.
 # -ffp-contract=off stays in effect for the runtime, so no FP result changes.
 if(PORT_SPU_AVX2 AND TARGET ps3recomp_runtime AND (NOT MSVC OR CMAKE_C_COMPILER_ID MATCHES "Clang"))
-    target_compile_options(ps3recomp_runtime PRIVATE -mavx2 -mfma -mbmi2)
+    target_compile_options(ps3recomp_runtime PRIVATE -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt)
 endif()
 
 # v181 PORT_C_NO_TLS_GUARDS (default ON): clang-cl in MSVC >= 19.25 compatibility puts an on-demand TLS-init guard
@@ -506,9 +506,13 @@ if(PORT_SPU_AVX2 AND (NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
     if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(_host_glue_fp "/clang:-ffp-contract=off")
     endif()
-    set_property(SOURCE ${PORT_GAME_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
-        -mavx2 -mfma -mbmi2 "${_host_glue_fp}")
-    message(STATUS "Host game glue:   AVX2/FMA/BMI2 codegen (FP contraction off)")
+    set(_host_glue_opts -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt "${_host_glue_fp}")
+    if(MSVC AND PORT_NO_GS)
+        list(APPEND _host_glue_opts /GS-)
+    endif()
+    set_property(SOURCE ${PORT_GAME_SOURCES} ${PS3RECOMP_SCAFFOLD} ${HLE_NID_TABLE} APPEND PROPERTY COMPILE_OPTIONS
+        ${_host_glue_opts})
+    message(STATUS "Host game glue + scaffold: AVX2/FMA/BMI/BMI2/LZCNT/MOVBE/POPCNT codegen (FP contraction off)")
 endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include

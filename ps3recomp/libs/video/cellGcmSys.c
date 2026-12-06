@@ -1303,6 +1303,8 @@ void gcm_forget_spu_blocks(void)
 
 /* v220 VC_WSRC diagnostic (rsx_d3d12_backend.c): sees EVERY SPU DMA PUT, including RSX-local and non-IO memory. */
 void (*g_vc_put_note)(u32 ea, u32 size) = 0;
+/* v237B ADAPT_LOD: adaptive draw-distance factor (infamous_clock_probe.h writes it, lodx_v231.h / rsx_d3d12_backend.c read it) */
+volatile float g_v237_lodf = 1.0f;
 void gcm_note_spu_put(u32 ea, u32 size)
 {
     if (g_vc_put_note) g_vc_put_note(ea, size);
@@ -2190,12 +2192,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         if (__builtin_expect(state_packet < 0, 0)) {
                             const char* e = getenv("GCM_STATE_PACKET");
                             const char* p = getenv("GCM_STATE_PACKET_PHASE");
-                            state_packet = (e && *e == '1') ? 1 : 0;
+                            state_packet = (e && *e == '0') ? 0 : 1;
                             state_packet_phase = (p && *p == '1') ? 1 : 0;
                             if (getenv("RSX_TRACE") || getenv("IMM_MTRACE") ||
                                 getenv("RSX_MHIST") || getenv("TCONST_DBG") ||
                                 getenv("SEQ_DBG")) state_packet = 0;
-                            fprintf(stderr, "[GCM] v245E state-packet dispatch %s (GCM_STATE_PACKET=1 on%s)%c",
+                            fprintf(stderr, "[GCM] v245E state-packet dispatch %s (GCM_STATE_PACKET=0 off%s)%c",
                                     state_packet ? "ON" : "off",
                                     state_packet_phase ? "; phase even=new, odd=old" : "", 10);
                         }
@@ -2265,8 +2267,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                             { static int sp2 = -1;
                               if (__builtin_expect(sp2 < 0, 0)) {
                                   const char* e2 = getenv("GCM_STATE_PACKET2");
-                                  sp2 = (e2 && *e2 == '1') ? 1 : 0;
-                                  fprintf(stderr, "[GCM] v246B state-packet ranges 2 (transform program, texture control3) %s (GCM_STATE_PACKET2=1 on)%c",
+                                  sp2 = (e2 && *e2 == '0') ? 0 : 1;
+                                  fprintf(stderr, "[GCM] v246B state-packet ranges 2 (transform program, texture control3) %s (GCM_STATE_PACKET2=0 off)%c",
                                           sp2 ? "ON" : "off", 10);
                               }
                               if (sp2) {

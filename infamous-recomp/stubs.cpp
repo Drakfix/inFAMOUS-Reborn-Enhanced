@@ -19,8 +19,8 @@
 #include <string>
 
 #include "ppu_recomp.h"
-/* v237B ADAPT_LOD: adaptive draw-distance factor (infamous_clock_probe.h writes it, lodx_v231.h reads it; 1 = off) */
-extern "C" { volatile float g_v237_lodf = 1.0f; }
+/* v237B ADAPT_LOD: adaptive draw-distance factor (defined in cellGcmSys.c; infamous_clock_probe.h writes it, lodx_v231.h reads it; 1 = off) */
+extern "C" volatile float g_v237_lodf;
 #include "infamous_clock_probe.h"
 #include "trainer.h"   /* F10 trainer */
 #include "ps3emu/ps3types.h"
