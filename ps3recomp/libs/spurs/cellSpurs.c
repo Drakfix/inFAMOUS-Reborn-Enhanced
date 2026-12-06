@@ -2110,7 +2110,7 @@ static int taskwait_adapt_active(void)
 static int v241a_lean(void)
 {
     extern volatile int g_ab_phase;
-    static int mode = -2, phase = -1, lim = 17;   /* Enhanced fork: <=16 CPUs keep V242A_WIDTH + V242A_NOBOOST; v242a_lean_bit masks 0x20/0x02/0x01 on >=12 CPUs */ static volatile int s_auto = 0; static volatile unsigned long long s_chk = 0;
+    static int mode = -2, phase = -1, lim = 12; static volatile int s_auto = 0; static volatile unsigned long long s_chk = 0;
     if (__builtin_expect(mode == -2, 0)) {
         const char* e = getenv("V241A_LEAN"); const char* ph = getenv("V241A_LEAN_PHASE"); const char* c = getenv("V241A_LEAN_CPUS");
         mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : -1;
@@ -2273,8 +2273,6 @@ static int v242a_lean_bit(int bit)
         fprintf(stderr, "[LEAN] v242A lean components 0x%02X, lite components 0x%02X (V241A_LEAN_BITS / V242A_LITE_BITS)\n", lb, li);
     }
     if (v241a_lean()) {
-        if (!s_lb_explicit && v242a_ncpu_cached() >= 12 && (bit & (0x20 | 0x02 | 0x01)))
-            return 0;
         /* v242A V242A_AUDKEEP (default 1 = on for >= V242A_AUDKEEP_CPUS (14) CPUs; 0 = off; _PHASE A/B): with lean on a
          * 14-16 CPU machine the audio kernel keeps its old spin (no lean audio nap): b947 16 CPUs lean raised late
          * audio holes 9.9 -> 15.9 per report, b950 the nap alone doubled them on 28 CPUs; at 12 CPUs lean lowered them. */

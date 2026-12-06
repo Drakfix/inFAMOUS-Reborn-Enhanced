@@ -48,6 +48,17 @@ if(PORT_SCRUB_PRIVATE AND EXISTS "${_scrub_root}/.installer"
     endif()
 endif()
 
+# Optional CPU microarchitecture tuning/targeting (e.g. znver3, native; empty = portable baseline).
+set(PORT_CPU_ARCH "" CACHE STRING "Optional target CPU microarchitecture for -march= (e.g. znver3, native; empty = portable)")
+if(NOT PORT_CPU_ARCH STREQUAL "" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    if(MSVC)
+        add_compile_options("/clang:-march=${PORT_CPU_ARCH}")
+    else()
+        add_compile_options("-march=${PORT_CPU_ARCH}")
+    endif()
+    message(STATUS "Target CPU arch: -march=${PORT_CPU_ARCH} (PORT_CPU_ARCH)")
+endif()
+
 # ---------------------------------------------------------------------------
 # v189 PORT_PGO: profile-guided optimisation for EVERYTHING (lifted PPU + SPU, runtime, renderer).
 #   OFF (default) = as before.
@@ -305,7 +316,10 @@ if(PORT_PPU_REGCACHE)
                 string(TOLOWER "${PORT_PPU_MEMLEAN}" _ma_mode)
                 set(_ma_cmd COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/ppu_memacc_v243.py" "${_out}" "${_out}"
                     "--list=${PORT_PPU_MEMLEAN_LIST}" "--hdr=${PS3RECOMP_DIR}/runtime/ppu/ppu_memory_v243.h" "--mode=${_ma_mode}" --stats)
-                set(_ma_deps "${PS3RECOMP_DIR}/tools/ppu_memacc_v243.py" "${PS3RECOMP_DIR}/runtime/ppu/ppu_memory_v243.h" "${PORT_PPU_MEMLEAN_LIST}")
+                set(_ma_deps "${PS3RECOMP_DIR}/tools/ppu_memacc_v243.py" "${PS3RECOMP_DIR}/runtime/ppu/ppu_memory_v243.h")
+                if(NOT PORT_PPU_MEMLEAN_LIST STREQUAL "ALL")
+                    list(APPEND _ma_deps "${PORT_PPU_MEMLEAN_LIST}")
+                endif()
             endif()
             add_custom_command(
                 OUTPUT "${_out}"

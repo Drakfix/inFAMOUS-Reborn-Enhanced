@@ -34,10 +34,12 @@ def main():
     mode = opts.get('--mode', 'ab').lower()
     if mode not in ('ab', 'all'):
         raise SystemExit('ppu_memacc_v243: --mode must be ab or all (got %r)' % mode)
-    names = set()
-    for ln in open(opts['--list'], encoding='utf-8', errors='replace'):
-        ln = ln.split('#', 1)[0].strip()
-        if ln: names.add(ln.split()[0])
+    names = None
+    if opts['--list'].upper() != 'ALL':
+        names = set()
+        for ln in open(opts['--list'], encoding='utf-8', errors='replace'):
+            ln = ln.split('#', 1)[0].strip()
+            if ln: names.add(ln.split()[0])
     hdr = opts['--hdr'].replace('\\', '/')
     L = open(src, encoding='utf-8', errors='replace').read().split('\n')
     sig = re.compile(r'^void (func_[0-9A-Fa-z_]+)\(ppu_context\* ctx\) \{')
@@ -46,9 +48,15 @@ def main():
         m = sig.match(l)
         if m: defs[m.group(1)] = i
     targets = set()
-    for n in names:
-        if n + '__n' in defs: targets.add(n + '__n')
-        elif n in defs and not L[defs[n]].rstrip().endswith('}'): targets.add(n)
+    if names is None:
+        for n, idx in defs.items():
+            if L[idx].rstrip().endswith('}'): continue
+            if not n.endswith('__n') and (n + '__n') in defs: continue
+            targets.add(n)
+    else:
+        for n in names:
+            if n + '__n' in defs: targets.add(n + '__n')
+            elif n in defs and not L[defs[n]].rstrip().endswith('}'): targets.add(n)
     o = []; inc_done = False; nt = 0
     i = 0
     while i < len(L):
@@ -78,8 +86,9 @@ def main():
     # forward declarations of the renamed twins are not needed: each is defined before its dispatcher
     open(dst, 'w', encoding='utf-8', newline='\n').write('\n'.join(o))
     if '--stats' in opts:
-        print('%s: v243A memlean %s %d of %d listed' %
-              (src, 'direct bodies' if mode == 'all' else 'twins', nt, len(names)))
+        scope = ('%d listed' % len(names)) if names is not None else 'ALL'
+        print('%s: v243A memlean %s %d of %s' %
+              (src, 'direct bodies' if mode == 'all' else 'twins', nt, scope))
 
 if __name__ == '__main__':
     main()

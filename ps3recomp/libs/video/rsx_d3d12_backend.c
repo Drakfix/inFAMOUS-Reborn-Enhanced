@@ -418,6 +418,10 @@ typedef struct {
     char* src;              /* HLSL source, kept for the PSO-failure dump */
     u32 cuse[16];           /* v46 VCB_PARTIAL: constants this VS reads (bit per vp_c[i]) */
     int cvalid, crel;       /* mask computed / VS indexes constants relatively (copy all) */
+    u16 crun_start[32];     /* precomputed contiguous constant runs for O(nr) memcpy */
+    u16 crun_len[32];
+    u8  ncruns;
+    u8  cruns_ok;
 } VPVSEntry;
 /* 2026-10-04: 16 -> 256. inFamous in-world uses far more than 16 VPs; eviction
  * memmoves every slot down, which invalidates EVERY FP PSO keyed on a shifted
@@ -3363,12 +3367,36 @@ static int vp_get_vs_impl(const rsx_state* st)
     {   /* v46: which constants does this VS read? */
         VPVSEntry* ve = &s_d3d.vp_vs[slot];
         memset(ve->cuse, 0, sizeof ve->cuse); ve->crel = 0; ve->cvalid = 1;
+        ve->ncruns = 0; ve->cruns_ok = 0;
         for (const char* q = strstr(hlsl, "vp_c["); q; q = strstr(q + 5, "vp_c[")) {
             const char* r = q + 5;
             if (*r >= '0' && *r <= '9') {
                 u32 v = (u32)strtoul(r, NULL, 10);
                 if (v < 512u) ve->cuse[v >> 5] |= 1u << (v & 31u);
             } else ve->crel = 1;
+        }
+        if (!ve->crel) {
+            u32 ci = 0;
+            u8 nr = 0;
+            int fits = 1;
+            while (ci < 512u) {
+                const u32 w = ve->cuse[ci >> 5] >> (ci & 31u);
+                if (!w) { ci = (ci | 31u) + 1u; continue; }
+                ci += (u32)__builtin_ctz(w);
+                u32 cj = ci + 1u;
+                while (cj < 512u) {
+                    const u32 z = ~ve->cuse[cj >> 5] >> (cj & 31u);
+                    if (z) { cj += (u32)__builtin_ctz(z); break; }
+                    cj = (cj | 31u) + 1u;
+                }
+                if (cj > 512u) cj = 512u;
+                if (nr >= 32u) { fits = 0; break; }
+                ve->crun_start[nr] = (u16)ci;
+                ve->crun_len[nr] = (u16)(cj - ci);
+                nr++;
+                ci = cj;
+            }
+            if (fits) { ve->ncruns = nr; ve->cruns_ok = 1; }
         }
     }
     s_d3d.vp_vs[slot].uses_c03 =
@@ -7366,6 +7394,13 @@ static float s_vcb_sh[512][4]; static int s_vcb_sh_ok = 0;
 static int s_vcb_cmp = -1;
 static int vcb_runs_equal(const VPVSEntry* ve, const rsx_state* st)
 {
+    if (ve->cruns_ok) {
+        for (u32 r = 0; r < ve->ncruns; r++) {
+            const u32 s = ve->crun_start[r];
+            if (memcmp(st->vertex_constants[s], s_vcb_sh[s], (size_t)ve->crun_len[r] * 16u)) return 0;
+        }
+        return 1;
+    }
     u32 i = 0;
     while (i < 512u) {
         const u32 w = ve->cuse[i >> 5] >> (i & 31u);
@@ -7652,25 +7687,31 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         const VPVSEntry* ve = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[vs_idx] : NULL;
         extern volatile int g_abx;
         if (part && ve && ve->cvalid && !ve->crel && RSX_MAX_VERTEX_CONSTANTS == 512 && !(g_abx & 0x4000)) {
-            /* v180: word-at-a-time run scan of the used-constant mask (ctz). The old loop below tested all 512
-             * bits one by one for EVERY draw (~1000 cycles x ~13k draws/frame, most of vp_record_cb's ~14 % of
-             * the FIFO thread in perf180). Same runs, same copies (checked against the old loop on 3 M masks).
-             * ABX 0x4000 = old loop (in-run A/B). */
-            u32 i = 0;
-            while (i < 512u) {
-                const u32 w = ve->cuse[i >> 5] >> (i & 31u);
-                if (!w) { i = (i | 31u) + 1u; continue; }
-                i += (u32)__builtin_ctz(w);
-                u32 j = i + 1u;
-                while (j < 512u) {
-                    const u32 z = ~ve->cuse[j >> 5] >> (j & 31u);
-                    if (z) { j += (u32)__builtin_ctz(z); break; }
-                    j = (j | 31u) + 1u;
+            if (ve->cruns_ok) {
+                for (u32 r = 0; r < ve->ncruns; r++) {
+                    const u32 s = ve->crun_start[r];
+                    const size_t bytes = (size_t)ve->crun_len[r] * 16u;
+                    memcpy(dst + (size_t)s * 16u, st->vertex_constants[s], bytes);
+                    if (s_vcb_cmp > 0) memcpy(s_vcb_sh[s], st->vertex_constants[s], bytes);
                 }
-                if (j > 512u) j = 512u;
-                memcpy(dst + (size_t)i * 16u, st->vertex_constants[i], (size_t)(j - i) * 16u);
-                if (s_vcb_cmp > 0) memcpy(s_vcb_sh[i], st->vertex_constants[i], (size_t)(j - i) * 16u);   /* v219m shadow (VCB_CMP=1) */
-                i = j;
+            } else {
+                /* v180: word-at-a-time run scan fallback for programs with >32 constant runs. */
+                u32 i = 0;
+                while (i < 512u) {
+                    const u32 w = ve->cuse[i >> 5] >> (i & 31u);
+                    if (!w) { i = (i | 31u) + 1u; continue; }
+                    i += (u32)__builtin_ctz(w);
+                    u32 j = i + 1u;
+                    while (j < 512u) {
+                        const u32 z = ~ve->cuse[j >> 5] >> (j & 31u);
+                        if (z) { j += (u32)__builtin_ctz(z); break; }
+                        j = (j | 31u) + 1u;
+                    }
+                    if (j > 512u) j = 512u;
+                    memcpy(dst + (size_t)i * 16u, st->vertex_constants[i], (size_t)(j - i) * 16u);
+                    if (s_vcb_cmp > 0) memcpy(s_vcb_sh[i], st->vertex_constants[i], (size_t)(j - i) * 16u);   /* v219m shadow (VCB_CMP=1) */
+                    i = j;
+                }
             }
             s_vcb_sh_ok = 1;
         } else if (part && ve && ve->cvalid && !ve->crel && RSX_MAX_VERTEX_CONSTANTS == 512) {
@@ -7720,8 +7761,10 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
       } }
 
     /* Viewport epilogue (see the render_frame notes this logic came from):
-     * x/y identity, z lane remaps GL clip z when the guest programs one. */
-    float* vpx = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16);
+     * x/y identity, z lane remaps GL clip z when the guest programs one.
+     * Stage in cached stack floats and flush once to write-combined upload memory. */
+    float* vpx_wc = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16);
+    __attribute__((aligned(32))) float vpx[8];
     const float* vs_ = st->viewport_scale;
     const float* vo_ = st->viewport_offset;
     vpx[0] = vpx[1] = vpx[3] = 1.0f;
@@ -7784,6 +7827,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         if (dlss_q) rsx_dlss_jitter_ndc(&vpx[4], &vpx[5]);
     }
 #endif
+    memcpy(vpx_wc, vpx, sizeof vpx);
 
     /* VPC_DUMP_FP=<hex fp>: for the first 3 draws using that fragment program,
      * print the vertex constants a world*viewproj VP reads (c256..c269, c464..c467),
