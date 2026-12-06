@@ -396,6 +396,7 @@ typedef struct {
     int pheap;          /* v32f: pool heap index of a placed resource, -1 = committed */
     u32 ppage, pnpages; /* v32f: its 4 KB page range inside that heap */
     u32 nlev;           /* v146: mip levels in the host resource */
+    int bcdec;          /* enhanced: BC texture with non-multiple-of-4 size, CPU-decoded into an RGBA8 resource */
 } VPTexSlot;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
@@ -5367,6 +5368,7 @@ static int s_tex_assoc_cfg = -1;
 static int s_tex_assoc_phase = -1;
 static u32 s_tex_assoc_bit = 0;
 static u64 s_tex_assoc_first = 0, s_tex_assoc_extra = 0, s_tex_assoc_scan = 0;
+static struct { u32 key, w, h, fmt, frame; } s_tex_fail[1024];   /* enhanced: failed-creation negative cache */
 
 static void tex_hash_reset(void)
 {
@@ -5972,6 +5974,55 @@ static void tcs_report(unsigned long long dt, u32 n)
  * TEX_FAST_DECODE_PHASE=0/1: fast path only on that A/B phase parity.  [TEX_FAST] reports uncompressed decode
  * cost by parity. */
 static int s_tfd_cfg = -1, s_tfd_phase = -1;
+/* Enhanced fork: D3D12 refuses BC1/2/3 resources whose top level is not a multiple of 4 (inFamous binds 2x2, 1x1,
+ * 256x1 and 1024x1 DXT1 textures thousands of times per frame). Creation failed on every bind: a 4096-slot victim
+ * scan + failing driver calls ~200 times a frame, an evicted good texture each time (re-uploaded next bind), and the
+ * unit bound NULL (black). These are now decoded on the CPU into an exact-size RGBA8 resource (R,G,B,A order, the
+ * same lanes the BC SRV presented). Source is standard little-endian DXT (it was copied to BC resources verbatim). */
+static void bc_decode_rgba(u8* dst, u32 dpitch, const u8* src, u32 w, u32 h, u32 bf)
+{
+    const u32 bb = (bf == 0x86u) ? 8u : 16u, bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+    for (u32 by = 0; by < bh; by++)
+        for (u32 bx = 0; bx < bw; bx++) {
+            const u8* blk = src + ((size_t)by * bw + bx) * bb;
+            const u8* cb = blk + (bb - 8u);
+            const u32 c0 = cb[0] | ((u32)cb[1] << 8), c1 = cb[2] | ((u32)cb[3] << 8);
+            u8 pal[4][4];
+            pal[0][0] = (u8)(((c0 >> 11) & 31u) * 255u / 31u); pal[0][1] = (u8)(((c0 >> 5) & 63u) * 255u / 63u); pal[0][2] = (u8)((c0 & 31u) * 255u / 31u); pal[0][3] = 255;
+            pal[1][0] = (u8)(((c1 >> 11) & 31u) * 255u / 31u); pal[1][1] = (u8)(((c1 >> 5) & 63u) * 255u / 63u); pal[1][2] = (u8)((c1 & 31u) * 255u / 31u); pal[1][3] = 255;
+            if (bf != 0x86u || c0 > c1) {
+                for (int k = 0; k < 3; k++) { pal[2][k] = (u8)((2u * pal[0][k] + pal[1][k] + 1u) / 3u); pal[3][k] = (u8)((pal[0][k] + 2u * pal[1][k] + 1u) / 3u); }
+                pal[2][3] = pal[3][3] = 255;
+            } else {
+                for (int k = 0; k < 3; k++) { pal[2][k] = (u8)((pal[0][k] + pal[1][k]) / 2u); pal[3][k] = 0; }
+                pal[2][3] = 255; pal[3][3] = 0;
+            }
+            const u32 idx = cb[4] | ((u32)cb[5] << 8) | ((u32)cb[6] << 16) | ((u32)cb[7] << 24);
+            u8 al[16]; int has_a = 0;
+            if (bf == 0x87u) {
+                has_a = 1;
+                for (int i = 0; i < 16; i++) al[i] = (u8)(((blk[i >> 1] >> ((i & 1) * 4)) & 15u) * 17u);
+            } else if (bf == 0x88u) {
+                has_a = 1;
+                u32 a[8]; a[0] = blk[0]; a[1] = blk[1];
+                if (a[0] > a[1]) { for (u32 i = 1; i < 7; i++) a[i + 1] = ((7u - i) * a[0] + i * a[1] + 3u) / 7u; }
+                else { for (u32 i = 1; i < 5; i++) a[i + 1] = ((5u - i) * a[0] + i * a[1] + 2u) / 5u; a[6] = 0; a[7] = 255; }
+                u64 bits = 0; for (int i = 0; i < 6; i++) bits |= (u64)blk[2 + i] << (8 * i);
+                for (int i = 0; i < 16; i++) al[i] = (u8)a[(bits >> (3 * i)) & 7u];
+            }
+            for (u32 py = 0; py < 4; py++) {
+                const u32 y = by * 4u + py; if (y >= h) break;
+                u8* row = dst + (size_t)y * dpitch;
+                for (u32 px = 0; px < 4; px++) {
+                    const u32 x = bx * 4u + px; if (x >= w) break;
+                    const u32 i = py * 4u + px;
+                    const u8* c = pal[(idx >> (2u * i)) & 3u];
+                    u8* d = row + (size_t)x * 4u;
+                    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = has_a ? al[i] : c[3];
+                }
+            }
+        }
+}
 static void tex_decode_d(void* dst, u32 dst_pitch, const u8* src, u32 w, u32 h, const rsx_tex_layout* tl, int rgba)
 {
     extern volatile int g_ab_phase;
@@ -6053,6 +6104,8 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * never Morton-swizzled on RSX). Row of blocks = (w/4)*blocksize. */
     u32 blkrow  = dxt ? tl.row_bytes : 0;
     u32 blkrows = dxt ? tl.rows      : 0;
+    const int bcdec = dxt && !cube && ((w & 3u) || (h & 3u));   /* enhanced: see bc_decode_rgba */
+    if (bcdec) dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     const u32 face_stride = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, 0) : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
     /* Sparse checksum of a texture's source bytes -- enough to notice an
@@ -6132,6 +6185,11 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * preferring one whose resource already has these dimensions (no create) unless it
      * is much more recent than the LRU one. */
     if (slot < 0) {
+        /* Enhanced fork: a texture whose resource creation failed is not retried for 600 frames -- every retry
+         * cost a full victim scan, failing driver calls and an evicted cached texture. */
+        { const u32 fi = hh & 1023u;
+          if (s_tex_fail[fi].key == key_off && s_tex_fail[fi].w == w && s_tex_fail[fi].h == h && s_tex_fail[fi].fmt == fmt &&
+              (u32)(s_tex_frame - s_tex_fail[fi].frame) < 600u) return -1; }
         int empty = -1, lru = -1, match = -1;
         for (int i = 0; i < VP_TEX_SLOTS; i++) {
             VPTexSlot* c = &s_d3d.vp_tex[i];
@@ -6285,14 +6343,14 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
-    u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
+    u32 pitch = ((bcdec ? w * 4u : tl.dst_row_bytes) + 255) & ~255u;
     int fresh = 0;
     /* v146: mip chain. Levels 1.. of every face are appended after all level-0 faces,
      * each 512-byte aligned with its own 256-byte pitch. */
     rsx_tex_level _lv[RSX_MAX_TEXTURE_LEVELS];
     /* v193: keyboard/mouse prompt icons instead of the guest's atlas (see kg_hit) */
     const u8* _kg_src = NULL;
-    if (_kg_k && dxt && !cube && basef == 0x88u && (w == 512u || w == 32u) && kg_ready()) {
+    if (_kg_k && dxt && !bcdec && !cube && basef == 0x88u && (w == 512u || w == 32u) && kg_ready()) {
         const u32 _nb = blkrow * blkrows;
         const int _e = kg_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, _nb, 0)) - 1;
         if (_e >= 0 && s_kg[_e].nb == _nb && memcmp(vm_base + off, s_kg[_e].orig, _nb) == 0) {
@@ -6332,7 +6390,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         { static int _n = 0; if (_nlev > 1 && (_n < 6 && _n++ < 6))
             fprintf(stderr, "[TEX] v146 0x%X %ux%u fmt 0x%02X cube %d: %u mip levels (guest %u)%c", off, w, h, fmt, cube, _nlev, mips, 10); }
     }
-    const u32 _rows0 = dxt ? blkrows : h;
+    const u32 _rows0 = (dxt && !bcdec) ? blkrows : h;
     const u32 _nf = cube ? 6u : 1u;
     /* Every cube face is a separate copy footprint. A one-row face occupies
      * only 256 bytes, but its successor must still start on a 512-byte boundary. */
@@ -6409,8 +6467,12 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                 &IID_ID3D12Resource, (void**)&t->res);
         }
-        if (FAILED(_hr))
+        if (FAILED(_hr)) {
+            const u32 fi = hh & 1023u;
+            s_tex_fail[fi].key = key_off; s_tex_fail[fi].w = w; s_tex_fail[fi].h = h; s_tex_fail[fi].fmt = fmt; s_tex_fail[fi].frame = s_tex_frame;
+            static int _fn = 0; if (_fn < 8) { _fn++; fprintf(stderr, "[TEX] create failed hr=0x%08X %ux%u fmt=0x%02X -- not retried for 600 frames%c", (unsigned)_hr, w, h, fmt, 10); }
             return -1;
+        }
         fresh = 1; hz_add(HZ_TEX_NEW, 1);   /* v225A */
         if (perf_on()) { s_perf_tex_create += perf_now() - _tc0; s_perf_tex_new++; }
     } else if (perf_on()) s_perf_tex_reup++;
@@ -6483,6 +6545,8 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
+    if (bcdec) bc_decode_rgba((u8*)mapped, pitch, _kg_src ? _kg_src : vm_base + off, w, h, basef);
+    else
     tex_decode_d(mapped, pitch, _kg_src ? _kg_src : vm_base + off, w, h, &tl,
                        rsx_texture_argb_is_rgba());   /* v235D TEX_FAST_DECODE */
 
@@ -6824,6 +6888,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, t->res, &sv, sh);
 
     t->nlev = _nlev;   /* v146 */
+    t->bcdec = bcdec;
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->face_stride = face_stride; t->used = 1; t->lru = s_tex_frame;
     if (assoc) tex_hash_link(slot, hh); else tex_assoc_note(hh, slot, 0);
@@ -7124,6 +7189,16 @@ static void lod_scale_tick(void)
         fprintf(stderr, "[LODSCALE] heap pass done: %u LOD records scaled x%.2f%c", s_lod_n, s_lod_k, 10); } }
 }
 
+/* Enhanced fork: developer hotkeys (F3 memory dump, F4 occlusion modes, F6 sky-LOD restriction, F8 cull-viewport
+ * toggle, F9 frame capture) are off unless DEBUG_HOTKEYS=1. Accidental presses wrote multi-GB memdump/ + rsxcap/
+ * folders and broke culling mid-session. Player keys (F1 FPS, F5 draw distance, F10 trainer, F11 fullscreen) stay. */
+static int dbg_hotkeys_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DEBUG_HOTKEYS"); on = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[HOTKEYS] developer F3/F4/F6/F8/F9 keys %s (DEBUG_HOTKEYS)%c", on ? "ON" : "off", 10); }
+    return on;
+}
 /* v159 F3: full guest memory dump (+ the F9 capture) for reverse-engineering the game's LOD/streaming state.
  * memdump\\dump_NNN.bin = "PS3MEM01", u64 frame, then records {u32 guest ea, u32 size, bytes} for every
  * committed, readable region of the 4 GB guest window (vm_base). Guest threads keep running while it writes
@@ -10198,7 +10273,7 @@ static void render_frame_exec(void)
                     if (s_duck_off && dr->tex[_u].off == s_duck_off)
                         s_duck_raw = dr->tex[_u].raw;
                     if (ts >= 0) {
-                        DXGI_FORMAT sf =
+                        DXGI_FORMAT sf = s_d3d.vp_tex[ts].bcdec ? DXGI_FORMAT_R8G8B8A8_UNORM :
                             (_bf == 0x85) ? DXGI_FORMAT_R8G8B8A8_UNORM :
                             (_bf == 0x8B) ? DXGI_FORMAT_R8G8_UNORM :
                             (_bf == 0x86) ? DXGI_FORMAT_BC1_UNORM :
@@ -11525,13 +11600,13 @@ skip_dump_consider: ;
     { static int f9_left = 0, f9_idx = 100, f9_wait = 0;
       { static int f6_was = 0;   /* v152: F6 = coarse-world restriction off/on (test for late-appearing cars) */
         const int no_alt = !(GetAsyncKeyState(VK_MENU) & 0x8000);
-        const int f6 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && no_alt && (GetAsyncKeyState(VK_F6) & 0x8000);
+        const int f6 = dbg_hotkeys_on() && s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && no_alt && (GetAsyncKeyState(VK_F6) & 0x8000);
         if (f6 && !f6_was) { g_lsk_f6_off = !g_lsk_f6_off;
             fprintf(stderr, "[LODSKY] v152 F6 -> coarse-world restriction %s%c", g_lsk_f6_off ? "OFF" : "ON", 10); }
         f6_was = f6; }
       { static int f4_was = 0;   /* v163c: F4 = job-205 main-view occlusion tree normal / neutral(+) / neutral(-) */
         extern volatile int g_occ_live;
-        const int f4 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F4) & 0x8000);
+        const int f4 = dbg_hotkeys_on() && s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F4) & 0x8000);
         if (f4 && !f4_was) { int m = g_occ_live < 0 ? 0 : g_occ_live; g_occ_live = (m + 1) % 3;
             fprintf(stderr, "[occ] F4 -> mode %d (%s)%c", g_occ_live,
                     g_occ_live == 0 ? "normal occlusion" : g_occ_live == 1 ? "occluder planes neutral d=+1e30" : "occluder planes neutral d=-1e30", 10); }
@@ -11545,7 +11620,7 @@ skip_dump_consider: ;
         static int cv = -1, f8_was = 0, logged = 0; extern uint8_t* vm_base;
         if (cv < 0) { const char* e = getenv("CULL_VP_SCALE"); cv = (e && *e == '0') ? 0 : 1;
             fprintf(stderr, "[CULLVP] v175 SPU cull viewport scaling %s (RES_SCALE %.0f; F8 toggles)%c", cv ? "ON" : "off", s_res_scale, 10); }
-        const int f8 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F8) & 0x8000);
+        const int f8 = dbg_hotkeys_on() && s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F8) & 0x8000);
         if (f8 && !f8_was) { cv = !cv; fprintf(stderr, "[CULLVP] F8 -> %s%c", cv ? "ON (cull at render resolution)" : "off (cull at 720p, game default)", 10); }
         f8_was = f8;
         if (vm_base && s_res_scale > 1.0f) {
@@ -11576,7 +11651,7 @@ skip_dump_consider: ;
       lodtab_tick();             /* v231 LOD_CLASS_SCALE draw-distance table */
       lod_scale_tick();          /* v160 LOD_DIST_SCALE (+ F5 toggle) */
       { static int f3_was = 0;   /* v159: F3 = guest memory dump + the F9 capture */
-        const int f3 = s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F3) & 0x8000);
+        const int f3 = dbg_hotkeys_on() && s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F3) & 0x8000);
         if (f3 && !f3_was) {
             ps3_guest_memdump();
             { static int ge = -1; if (ge < 0) { const char* e = getenv("GEOM_DUMP"); ge = (e && *e == '0') ? 0 : 1; }
@@ -11585,7 +11660,7 @@ skip_dump_consider: ;
                 fprintf(stderr, "[RSXCAP] F3: capturing the next 3 frames (with the memory dump)%c", 10); }
         }
         f3_was = f3; }
-      if (s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F9) & 0x8000)) {
+      if (dbg_hotkeys_on() && s_d3d.hwnd && GetForegroundWindow() == s_d3d.hwnd && !(GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F9) & 0x8000)) {
           if (!f9_wait) { f9_left = 3; f9_wait = 1; s_cp_armed = 1;
               fprintf(stderr, "[RSXCAP] F9: capturing the next 3 frames%c", 10); }
       } else f9_wait = 0;
