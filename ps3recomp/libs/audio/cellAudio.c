@@ -21,6 +21,9 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>    /* v145 */
+#ifdef _WIN32
+#include "../../runtime/platform/audio_precise_wait_win32.h"
+#endif
 
 /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
  * rather than including sys_event.h to avoid pulling PPU context/syscall
@@ -1027,13 +1030,17 @@ static uint64_t audio_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 #endif
 }
-static void audio_sleep_short(uint64_t ns_left)
+static void audio_sleep_short(uint64_t ns_left, int precise_wait)
 {
 #ifdef _WIN32
     /* v59: Sleep(0) returns at once when nothing else at this (now TIME_CRITICAL) priority
      * is runnable, so the last 1.5 ms was a hot spin; yield the core instead. */
-    if (ns_left > 1500000ull) Sleep(1); else SwitchToThread();
+    if (ns_left > 1500000ull) {
+        if (precise_wait) audio_precise_wait_1ms();
+        else Sleep(1);
+    } else SwitchToThread();
 #else
+    (void)precise_wait;
     usleep(ns_left > 1500000ull ? 1000 : 200);
 #endif
 }
@@ -1205,6 +1212,12 @@ static void audio_mix_loop_paced(void)
      * v59: 3 -> 8 blocks (16 -> 43 ms). With the game at 15-20 fps the mixer thread is
      * sometimes held off the CPU for several ms; 3 blocks ran the device dry = stutter. */
     int prime = 8;
+    int precise_wait = 0;
+#ifdef _WIN32
+    const char* wait_env = getenv("AUDIO_PRECISE_WAIT");
+    precise_wait = wait_env && strcmp(wait_env, "1") == 0;
+    fprintf(stderr, "[audio-timing] Host 1 ms QPC wait %s\n", precise_wait ? "enabled" : "disabled");
+#endif
 #ifdef _WIN32
     /* v59: this thread is the audio clock. TIME_CRITICAL + MMCSS "Pro Audio" so a busy
      * frame cannot delay it (it sleeps ~5 ms between blocks). AUDIO_PRIO=0 -> normal. */
@@ -1257,7 +1270,7 @@ static void audio_mix_loop_paced(void)
                 eager = 1; n_eager++;
             } else {
                 if (primed) audio_feed_device(1);
-                audio_sleep_short(next - now);
+                audio_sleep_short(next - now, precise_wait);
                 continue;
             }
         }
@@ -1272,7 +1285,8 @@ static void audio_mix_loop_paced(void)
                 if (now - late_t0 < (uint64_t)elastic_us * 1000ull) {
                     audio_feed_device(1);
 #ifdef _WIN32
-                    Sleep(1);
+                    if (precise_wait) audio_precise_wait_1ms();
+                    else Sleep(1);
 #else
                     usleep(250);
 #endif

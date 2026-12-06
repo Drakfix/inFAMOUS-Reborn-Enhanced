@@ -7,6 +7,9 @@
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
+#ifdef _WIN32
+#include "../platform/audio_precise_wait_win32.h"
+#endif
 #include <stdlib.h>
 
 /* ---------------------------------------------------------------------------
@@ -217,6 +220,22 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     { extern int ps3_spurs_kick_us(void); extern void ps3_spurs_kick(void);
       static int s_kus = -2; if (s_kus == -2) s_kus = ps3_spurs_kick_us();
       if (s_kus >= 0 && usec <= (uint64_t)s_kus) ps3_spurs_kick(); }
+
+#ifdef _WIN32
+    /* BCES00220 brbDriver polls SPU mixer completion through this 1 ms sleep. */
+    if (usec == 1000 && ctx->lr == 0x0055AFDCu) {
+        static __declspec(thread) int precise_wait = -1;
+        if (precise_wait < 0) {
+            const char* wait_env = getenv("PS3_AUDIO_PRECISE_WAIT");
+            precise_wait = wait_env && strcmp(wait_env, "1") == 0;
+            fprintf(stderr, "[audio-timing] brbDriver 1 ms QPC wait %s\n", precise_wait ? "enabled" : "disabled");
+        }
+        if (precise_wait) {
+            audio_precise_wait_1ms();
+            return CELL_OK;
+        }
+    }
+#endif
 
     /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,<lr-hex>:<us>...]: shorten the sleep of a known POLL site.
      * A poll loop re-checks its condition after every usleep, so waking early only makes it notice

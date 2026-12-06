@@ -54,3 +54,13 @@ __pycache__/
 *.pyc
 *.pre_*
 *.bak
+*.bak.cmd
+
+# Optional third-party upscaler SDKs (downloaded locally)
+/dlss-sdk/
+/fsr-sdk/
+installer/*.bak.*
+installer/launch.txt
+installer/launcher-features.txt
+installer/infamous-installer.exe
+infamous-recomp/*.hlsl
