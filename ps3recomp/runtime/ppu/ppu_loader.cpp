@@ -3793,7 +3793,7 @@ static void telem_cpu_report(double win_ms)
     static NtQIT q = (NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
     enum { NT = 1024 };
     static DWORD ids[NT]; static unsigned long long prev[NT]; static int used = 0;
-    struct Row { DWORD id; double pct; unsigned long long rva; } rows[NT]; int nr = 0;
+    struct Row { DWORD id; double pct; unsigned long long rva; unsigned long long sa; } rows[NT]; int nr = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     THREADENTRY32 te; te.dwSize = sizeof te;
@@ -3817,16 +3817,30 @@ static void telem_cpu_report(double win_ms)
                 total += pct;
                 unsigned long long sa = 0;
                 if (q) q(h, 9 /* ThreadQuerySetWin32StartAddress */, &sa, sizeof sa, NULL);
-                if (pct >= 2.0 && nr < NT) { rows[nr].id = te.th32ThreadID; rows[nr].pct = pct; rows[nr].rva = sa >= base ? sa - base : sa; nr++; }
+                if (pct >= 2.0 && nr < NT) { rows[nr].id = te.th32ThreadID; rows[nr].pct = pct; rows[nr].rva = sa >= base ? sa - base : sa; rows[nr].sa = sa; nr++; }
             }
         }
         CloseHandle(h);
     }
     CloseHandle(snap);
     for (int i = 1; i < nr; i++) { Row r = rows[i]; int j = i - 1; while (j >= 0 && rows[j].pct < r.pct) { rows[j + 1] = rows[j]; j--; } rows[j + 1] = r; }
-    char line[2048]; int o = snprintf(line, sizeof line, "[TELEM-CPU] process %.0f%% of one core; threads >=2%%:", total);
-    for (int i = 0; i < nr && o < (int)sizeof line - 48; i++)
-        o += snprintf(line + o, sizeof line - o, " %lu:%.0f%%@%llX", (unsigned long)rows[i].id, rows[i].pct, rows[i].rva);
+    char line[4096]; int o = snprintf(line, sizeof line, "[TELEM-CPU] process %.0f%% of one core; threads >=2%%:", total);
+    for (int i = 0; i < nr && o < (int)sizeof line - 96; i++) {
+        HMODULE hm = NULL;
+        char path[MAX_PATH];
+        if (rows[i].sa != 0 &&
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)(uintptr_t)rows[i].sa, &hm) &&
+            hm && hm != (HMODULE)(uintptr_t)base && GetModuleFileNameA(hm, path, sizeof path)) {
+            const char* name = path;
+            for (const char* p = path; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+            o += snprintf(line + o, sizeof line - o, " %lu:%.0f%%@%s+%llX",
+                          (unsigned long)rows[i].id, rows[i].pct, name,
+                          (unsigned long long)(rows[i].sa - (unsigned long long)(uintptr_t)hm));
+        } else {
+            o += snprintf(line + o, sizeof line - o, " %lu:%.0f%%@%llX", (unsigned long)rows[i].id, rows[i].pct, rows[i].rva);
+        }
+    }
     fprintf(stderr, "%s\n", line);
 }
 #endif
