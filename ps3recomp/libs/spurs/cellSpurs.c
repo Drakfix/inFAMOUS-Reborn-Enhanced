@@ -4200,8 +4200,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * mixer job at the moment it is the bottleneck. The thread owns a reserved physical core (v141
              * ps3_audio_core_claim), so spinning costs nothing elsewhere. */
             static int s_inst1_nap = -1;
-            if (s_inst1_nap < 0) { const char* e = getenv("SPURS_INST1_NAP"); s_inst1_nap = (e && *e == '0') ? 0 : 1;
-                                   fprintf(stderr, "[spurs-kern] v182 audio kernel naps: %s (SPURS_INST1_NAP)\n", s_inst1_nap ? "after 0.5 ms idle" : "never (spin)"); }
+            if (s_inst1_nap < 0) { const char* e = getenv("SPURS_INST1_NAP"); s_inst1_nap = (e && *e == '1') ? 1 : 0;
+                                   fprintf(stderr, "[spurs-kern] v182 audio kernel naps: %s (SPURS_INST1_NAP)\n", s_inst1_nap ? "after 2 ms idle (old)" : "never (spin)"); }
             const int k_lean = v241a_lean();   /* v241A */
             {   /* v242A V242A_LLSPIN -> spu_channels.c */
                 extern volatile int g_v242a_llspin; extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
@@ -4212,7 +4212,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (g_v242a_llspin != ll) g_v242a_llspin = ll;
             }
             const int k_lean_aud = v242a_lean_bit(0x02), k_lean_spin = v242a_lean_bit(0x01);   /* v242A components (== k_lean by default) */
-            LONGLONG k_aud_t = k_lean_aud ? s_freq / 3333 : s_freq / 2000;
+            LONGLONG k_aud_t = k_lean_aud ? s_freq / 3333 : s_freq / 500;
             if (k_hot && k_lean_aud && v242a_feat(&s_v242a_audspin, 0)) {   /* v242A V242A_AUDSPIN */
                 static LONGLONG s_as = -1; if (s_as < 0) { const char* e = getenv("V242A_AUDSPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; s_as = (LONGLONG)us * s_freq / 1000000; }
                 k_aud_t = s_as;
