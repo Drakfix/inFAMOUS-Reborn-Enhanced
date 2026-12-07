@@ -1,58 +1,127 @@
 # inFAMOUS Reborn Enhanced
 
-> **Community Optimization & Bugfix Fork of [whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn).**
-> Includes CPU/SPURS scheduling fixes (for 6C/12T–8C/16T CPUs such as Ryzen 7 5800X3D), an `O(1)` D3D12 texture cache, ThinLTO + VMX SIMD register caching, QPC 1 ms audio timing + WASAPI format conversion, D3D12 cubemap alignment fixes (PR #100), Wine/Proton shadow PCF shader fixes, Hor+ ultrawide support (`INFAMOUS_ASPECT`), VRR/tearing support (`PRESENT_TEARING`), and KBM/UI QoL improvements.
+A performance and bug-fix fork of [whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn), the native
+Windows port of **inFamous** (PS3, 2009, European releases `BCES00220` / `BCES00609`). The game's PPU and SPU code is
+statically recompiled to x86-64 with [ps3recomp](https://github.com/sp00nznet/ps3recomp) and runs as a normal Windows
+program, not under an emulator.
 
-An unofficial native Windows port of **inFamous** (PlayStation 3, 2009, European
-releases `BCES00220` and `BCES00609`). The game's PowerPC (PPU) and SPU code is statically
-recompiled to x86-64 C/C++ with [ps3recomp](https://github.com/sp00nznet/ps3recomp),
-so it runs as a normal Windows program rather than under an emulator.
+> **Status: work in progress, private.** Upstream development has stopped. This fork continues from upstream commit
+> `06a6555` (Merge PR #41) and focuses on three things: game-breaking bugs, audio, and CPU performance in the open
+> city. It is **not** supported by the upstream author. Please don't report bugs from this fork upstream.
 
-**This repository contains no game code or data.** You build the game yourself,
-on your own PC, from your own copy of the game.
+**This repository contains no game code or data.** You build the game yourself from your own disc dump.
 
-## Easy install
+---
 
-Download **inFamous Setup.exe** from the latest release, run it, choose your
-`.iso` (an encrypted image works with its `.dkey` next to it) or your game
-folder (the one with `PS3_GAME` in it), pick an install location and press
-**Install**.
+## Where things stand
 
-Setup checks for Python and the C++ build tools and offers to install them,
-copies the game out of the disc image, regenerates the recompiled code from your
-copy, builds it and adds an inFamous shortcut. Running Setup again on the same
-folder updates or repairs the install and only redoes what changed.
+Measured on a Ryzen 7 5800X3D + RTX 4060, 1080p native, `LOD_CLASS_SCALE=1.5` (about 2.25× the console's draw area):
 
-## Updating
+| Scene | Frame rate |
+|---|---|
+| Heavy open-city traversal | ~36–40 FPS, dips to ~32 |
+| Alleys, rooftops, looking at the sky | 55–60 FPS |
+| Audio | Clean in normal play (no stutter, no cut-outs) |
 
-When a new version is published here, players update in place instead of reinstalling:
-**Update now** in Setup (it finds the existing install), the **Update inFamous** shortcut in
-the Start menu, or `Update inFamous.cmd` in the install folder. The updater compares every file
-with this repository, downloads only what changed, regenerates the game code only if the
-port's patches changed, and recompiles only the affected parts. Installs made with an older
-Setup need one run of the new Setup on the same folder first.
+The GPU is mostly idle. The limits are CPU threads:
+- the RSX FIFO thread, which turns the game's GPU commands into D3D12 draws (~23 ms/frame);
+- the D3D12 render thread (~21 ms);
+- the main PPU thread, which waits ~12 ms/frame on SPU jobs.
 
-## Requirements
+The upstream baseline was never measured on the same setup with the same method, so the table shows current numbers only.
 
-- Your own inFamous disc dump, European release (`BCES00220` or `BCES00609`).
-- Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
-- A CPU with SSE4.1 (2008 or newer). On CPUs without AVX2 (Intel before 2013, Pentium/Celeron
-  without AVX, AMD before 2015) Setup builds a slower compatibility version automatically.
-  On PCs with 16 or fewer CPU threads the game uses fewer threads and less CPU (tested down to 4 threads).
-  On CPUs with more than 4 and fewer than 8 threads the per-workload thread cap is skipped: with the
-  cores saturated, running every lane of a parallel pass on its own thread finishes the pass faster
-  (bench on a 6/6 i5-9400 without a frame limiter: 50.2 -> 54.2 fps average in the same run, p99
-  frame time 25.4 -> 24.0 ms, task wait 11.4 -> 9.3 ms).
-- [Python 3.10+](https://www.python.org/downloads/) with "Add python.exe to
-  PATH" ticked.
-- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/)
-  with the **Desktop development with C++** workload and the **C++ Clang
-  Compiler for Windows** component.
-- [RPCS3](https://rpcs3.net), only if your `PS3_GAME\USRDIR` has `EBOOT.BIN`
-  but no decrypted `EBOOT.elf`. Setup uses it to decrypt the executable.
-- About 10 GB of free disk space and 16 GB of RAM.
+## What this fork changes
 
-## Building manually
+All changes are in the git history since `06a6555`. Most are controlled by environment variables in
+`installer/infamous.toml` (the launch settings) and `Play inFamous.cmd`.
+
+### Fixes
+- **D3D12 cube-map face alignment** (upstream PR #100), plus a guard for `dbt_supported()`. `d83aba0`
+- **Black units / ~200 failed texture creates per frame:** D3D12 refuses BC (DXT) textures whose size isn't a
+  multiple of 4 (inFamous uses 1×1, 2×2, 256×1 …). These are now decoded to RGBA8 on the CPU. `3006101`
+- **30 FPS slow-motion:** the game clamps its time step to 1/30 s. The fork raises the clamp to 1/15 s by writing one
+  guest byte. It's on by default; `INFAMOUS_REALTIME_DT=0` restores the original. *Not yet verified for physics side
+  effects at low frame rates.* `2761c6d`
+- **Double frame pacing** with vsync + the 60 FPS menu cap. `2761c6d`
+- **Fast-movement texture flicker:** draw replay (`DRW`) now uses hardware write-watch (`VC_WW`) instead of the software
+  dirty tracker, which missed some writes. `2761c6d`, `c1d93dd`
+
+### Audio
+- Short audio waits use a Windows high-resolution waitable timer (`AUDIO_PRECISE_WAIT`, `PS3_AUDIO_PRECISE_WAIT`).
+  *Note:* an earlier commit in this fork (`d83aba0`) had introduced a busy-wait that cost a full core; `a1fbf6d`
+  replaced it. That fixes the fork's own regression; it isn't a gain over upstream.
+- The game's audio driver polls the SPU mixer with 1 ms sleeps. `PS3_USLEEP_CAP=0055AFDC:250` shortens that poll to
+  0.25 ms, which halves the average wait (1.13 → 0.54 ms). `f3871c5`
+- `AUDIO_STRETCH=1` (max 1.25), `AUDIO_STALL_MAX=8`, `PS3_AUDIOCORE_MIN_CPUS=16`, and SPURS spin limits kept at
+  `lim=17` so busy SPU workers can't starve audio during explosions. `6c9c95e`, `f3871c5`
+
+### Renderer, SPU, PPU (performance)
+- SRV aliasing extended to shadow-receiving draws (the alias key now includes the depth target); unused NULL SRV writes
+  skipped; bit-scan loops; cached sampler table; precomputed vertex-program constant runs. `09d691d`, `e6395ed`, `5e1d337`
+- SPU runtime hot paths inlined (`spu_img_restore`, cached MFC pointer, coherency bitmap test). `5e1d337`
+- Missing SPU job entry points added for overlays 202/211. `8fc1ba6`
+- Lean PPU memory accessors applied to all lifted functions (`PORT_PPU_MEMLEAN=ALL`), ThinLTO in the installer build,
+  optional `-DPORT_CPU_ARCH=znver3`. `09d691d`
+- Logging is quieter unless `PS3_TELEM=1` / `PS3_VERBOSE=1`.
+
+### Quality of life
+- **Default Movement** option (Walk or Run by default; hold Shift for the other). `bc40f80`
+- `PRESENT_TEARING` (VRR / tearing when vsync is off) is on by default. `PRESENT_TEARING=0` turns it off.
+- **Experimental Hor+ ultrawide** (`INFAMOUS_ASPECT=<ratio>`, e.g. `2.388889`). Off by default. It patches 16:9
+  constants found in a guest memory range, so treat it as a hack.
+- Debug hotkeys (F3/F4/F6/F8/F9) only work with `DEBUG_HOTKEYS=1`. `3006101`
+- `BCES00609` accepted by the installer (same executable as `BCES00220`).
+
+### Defaults changed in runtime code (behaviour differs from upstream even without the launcher)
+`VC_WW`, `DRW`, `TEX_FAST_DECODE`, `TASKWAIT_ADAPT` and `PRESENT_TEARING` now default **on**. Set any of them to `0`
+to get upstream behaviour back.
+
+### Tried and reverted
+See [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md) §4:
+- `SPURS_INST1_NAP=1` (choppy audio);
+- `VC_SWD` (flicker);
+- `ANIM_LOD` / `ADAPT_LOD` (half-rate animation, short draw distance);
+- reserving extra cores;
+- `lim=12` (audio starvation);
+- `TEX_WW` (texture skip that almost never skipped);
+- audio "ahead-resync" (crackling).
+
+## Where it's heading
+
+The plan is in **[PERF_PLAN.md](PERF_PLAN.md)**. In short:
+1. **Benchmark first:** a fixed route, A/B testing within one run, a log analyzer that reports PASS/FAIL, and a measured
+   noise floor.
+2. **Diagnostics before rewrites:** is the 12 ms SPU wait slow SPU code or slow scheduling? Why did texture write-watch
+   fail? Where does the FIFO thread spend its time? How does frame time change with draw distance?
+3. **FIFO thread:** parallel per-draw preparation (target < 12 ms).
+4. **Render thread:** texture change tracking, then parallel D3D12 command-list recording (target < 14 ms).
+5. **Main thread + SPU:** scheduling fixes or a whole-function SPU compiler for the hot culling jobs, depending on step 2.
+
+Rules for every change: opt-in and A/B-able, a CHECK mode that compares against the old code, numbers in the commit
+message, and reverts logged as reverts. Target: a measured 50+ FPS in heavy city scenes with clean audio; 60 FPS at
+1.5× draw distance is a stretch goal.
+
+| Document | Contents |
+|---|---|
+| [PERF_PLAN.md](PERF_PLAN.md) | The active plan: phases, rules, acceptance criteria |
+| [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md) | Every change, revert and measurement so far |
+| [OVERHAUL_ROADMAP.md](OVERHAUL_ROADMAP.md) | Earlier draft roadmap and a comparison with other PS3 recomps (background; its time estimates are not realistic) |
+
+---
+
+## Building and playing
+
+There are no prebuilt releases for this fork yet. Build from source:
+
+**Requirements:**
+- Windows 10/11 x64 and a D3D12 GPU.
+- [Python 3.10+](https://www.python.org/downloads/) on PATH.
+- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with **Desktop development with C++**
+  and **C++ Clang Compiler for Windows**.
+- [Rust](https://rustup.rs) (for the installer).
+- Your own European disc dump. [RPCS3](https://rpcs3.net) is needed only if you have `EBOOT.BIN` but no decrypted
+  `EBOOT.elf`.
+- About 10 GB of disk space and 16 GB of RAM.
 
 ```bat
 cd installer
@@ -60,107 +129,40 @@ cargo build --release
 target\release\infamous-installer --game "D:\Dumps\inFamous"
 ```
 
-`infamous-installer doctor` checks the requirements only. Finished steps are
-skipped when you run it again, so an interrupted install continues where it
-stopped. See [installer/README.md](installer/README.md) for every step and the
-maintainer commands.
+`infamous-installer doctor` checks the requirements. Finished steps are skipped on re-runs. See
+[installer/README.md](installer/README.md) for details.
 
-## Playing
+Run the game with **inFamous** (launcher with options) or `Play inFamous.cmd`. Settings are also in the pause menu
+(**Settings**) and saved to `settings.ini`. **F10** opens the trainer (`TRAINER=0` disables it).
 
-Run **inFamous** (the shortcut Setup made). It opens a small options window first
-(vsync, frame cap, resolution, language and more, saved to `settings.ini`);
-**Play** starts the game. The same settings are in the game's pause menu under
-**Settings**. Controllers work as on the console, and keyboard and mouse are supported.
-Under **Controls** in the launcher and **Settings > Controls** in the game, **Default Movement**
-selects Walk (hold Shift to run) or Run (hold Shift to walk). Restart the game after changing it.
+Self-update (`Update inFamous.cmd`) is configured in `installer/infamous.toml` `[update].repo`. It doesn't work while
+this repository is private.
 
-**Ultrawide & VRR:** Set `INFAMOUS_ASPECT=<ratio>` (e.g., `2.388889` for 3440x1440) in `settings.ini`
-or environment for Hor+ 3D camera scaling, and `PRESENT_TEARING=1` (enabled by default when VSync is off)
-for variable refresh rate / tear-enabled low-latency presentation.
-
-The distance blur that hides pop-in is upsampled smoothly instead of showing blocks at high resolution
-(`DEPTH_BLUR_SMOOTH=0` for the original). In blackout areas the game starts it about four times closer;
-`DEPTH_BLUR=2` keeps it at the powered-area distance there, and `DEPTH_BLUR=0` turns it off entirely.
-
-Parked cars and wrecks are placed by a spawner that fills parking spots in a region around the camera, so
-they appear and vanish a few car lengths away. `CAR_PARK_SCALE=2` doubles that region (cars appear and vanish
-twice as far out). It only scales the spawner that places cars; `LOD_DIST_SCALE` above 1 breaks the street
-lights, so keep that one at 1.
-
-Frames with more draws than the renderer records at once (28672, reached with a high `LOD_CLASS_SCALE` in
-the city) are split into parts. That used to hang the GPU ("device lost") and now only costs some speed.
-
-**F10** opens the in-game trainer: God Mode, Infinite Energy, Refill Health,
-Max Health x2/x5/x10, Add XP, Karma +/-, Kill Enemies / Civilians, Super Speed
-and Player Model (play as Zeke, Trish, Kessler, Alden or John). Set `TRAINER=0`
-to turn it off.
-
-## DLSS and FSR (optional)
-
-The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling, and AMD FSR frame generation.
-They are not included in the download because NVIDIA and AMD distribute their SDKs themselves,
-but both are free and take a few minutes to add.
-
-- **DLSS** needs an NVIDIA RTX graphics card.
-- **FSR** works on any modern GPU (NVIDIA, AMD or Intel). FSR 4 needs a Radeon RX 9000 card;
-  other cards get FSR 3.1 automatically.
-
-**1. Download the SDK(s) you want.** You need the **source code**, not a Windows or Linux demo.
-On the page, click the green **Code** button, then **Download ZIP**. If you go through the
-Releases page instead, pick **Source code (zip)**, not the files with "demo" or "samples" in the name.
-
-| For | Download | Rename the extracted folder to |
-|---|---|---|
-| DLSS / DLAA | [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) | `dlss-sdk` |
-| FSR and frame generation | [github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | `fsr-sdk` |
-
-**2. Put the folder(s) in your inFamous install folder**, next to `infamous-recomp` and
-`ps3recomp`:
-
-```
-inFamous\
-  dlss-sdk\        <- contains include\ and lib\
-  fsr-sdk\         <- contains Kits\
-  infamous-recomp\
-  ps3recomp\
-  ...
-```
-
-Make sure you don't end up with a folder inside a folder (`dlss-sdk\DLSS-main\include`).
-`include` (DLSS) or `Kits` (FSR) must be directly inside.
-
-**3. Rebuild the game once.** Open a Command Prompt in the install folder and run:
+### DLSS / FSR (optional)
+Download the source ZIP of [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) and/or
+[FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). Extract them next to `infamous-recomp` as
+`dlss-sdk\` (containing `include\` and `lib\`) and `fsr-sdk\` (containing `Kits\`). Then rebuild once:
 
 ```bat
 type nul > .installer\update.pending
 "Update inFamous.cmd"
 ```
 
-This rebuilds the game with the SDK(s), which takes a while. Any later update also picks them up
-automatically, so you only do this once.
+Enable them in game under **Settings > Upscaling / Frame Generation**. They take effect after a restart.
 
-**4. Turn it on in game:** pause, then **Settings**, then **Upscaling** (DLAA, DLSS Quality /
-Balanced / Performance, FSR Native AA / Quality / Balanced / Performance) and **Frame
-Generation**. The same options are in the launcher's options window. Upscaling and frame
-generation apply after a restart.
-
-If the **Upscaling** row is missing, the build didn't find the SDK: check the folder names and
-layout from step 2, then repeat step 3.
-
-## How it works
+## Repository layout
 
 | Path | Contents |
 |---|---|
-| `ps3recomp` | The recompiler toolkit and runtime: PPU and SPU lifters, HLE system libraries, RSX on Direct3D 12, audio and input |
-| `infamous-recomp` | The inFamous-specific parts: program entry, game stubs and fixes, asset tools |
-| `installer` | Setup and the command-line installer: reads the disc, regenerates the code from your game, applies `installer/patches`, builds |
-| `installer/infamous.toml` | Everything about the game and the port: pipeline steps, generated files, build and launch settings |
-| `installer/generated.lock` | Hashes of each generated file before and after the port's patches |
+| `ps3recomp/` | Recompiler toolkit and runtime: PPU/SPU lifters, HLE libraries, RSX on D3D12, audio, input |
+| `infamous-recomp/` | Game-specific code: entry point, stubs and fixes, clock probe, trainer |
+| `installer/` | Setup / CLI installer, `infamous.toml` (pipeline and launch settings), patches applied to generated code |
 
 ## Credits
 
-- [ps3recomp](https://github.com/sp00nznet/ps3recomp) by sp00nznet and
-  contributors (see [ps3recomp/CONTRIBUTORS.md](ps3recomp/CONTRIBUTORS.md)).
-- [RPCS3](https://rpcs3.net), used to decrypt the game executable.
+- [whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn): the original port this fork is built on.
+- [ps3recomp](https://github.com/sp00nznet/ps3recomp) by sp00nznet and contributors (MIT, see
+  [ps3recomp/CONTRIBUTORS.md](ps3recomp/CONTRIBUTORS.md)).
+- Upstream community PRs: #41 (EddyGameDev), #82 (artcrur), #89 (MobileHomeGundam), #100.
+- [RPCS3](https://rpcs3.net), for executable decryption.
 - Sucker Punch Productions, for the game.
-- [Lorenzo Aiello](https://github.com/aiellolorenzo23) and [ibrahimpuri](https://github.com/ibrahimpuri), for their support.

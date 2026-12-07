@@ -1,0 +1,90 @@
+# inFAMOUS Reborn Enhanced — Optimization & Experiment Log
+
+This document records every optimization, bug fix, revert, and benchmark measurement tested on `inFamous Reborn Enhanced` (`main` branch, forked from upstream `06a6555`).
+
+---
+
+## 1. Test Hardware & Target
+
+- **CPU:** AMD Ryzen 7 5800X3D (8C / 16T Zen 3)
+- **GPU:** NVIDIA GeForce RTX 4060 (8 GB VRAM)
+- **RAM:** 32 GB
+- **OS:** Windows
+- **Target:** Smooth native 1080p (`RES_SCALE=1.5`, `TEX_ANISO=16`, `UPSCALER=off`, `FSR_FG=0`) at 60 FPS with `LOD_CLASS_SCALE=1.5` (user-rejected `1.0x` pop-in), zero fast-movement flicker, and zero audio stutter/cutoffs.
+- **Upstream Base Commit:** `06a6555` (`Merge pull request #41 from EddyGameDev/lowcpu-width-default`)
+
+---
+
+## 2. Commit History (`d83aba0` -> `f3871c5`, 18 commits)
+
+| Commit | Date | Summary |
+| :--- | :--- | :--- |
+| `d83aba0` | 2026-12-05 | **Baseline fixes:** PR #100 D3D12 cubemap face alignment & `dbt_supported()` guard; QPC 1 ms audio wait foundation. |
+| `bc40f80` | 2026-12-05 | **CPU/SPURS & Cache:** CPU/SPURS tuning, O(1) RSX texture cache, ThinLTO + PGO + VMX codegen, WASAPI QoL, DLSS/FSR SDK support. |
+| `c5c38dd` | 2026-12-05 | **Hybrid Lean & Guards:** Zero-alloc DLSS tracker, 16-CPU SPURS hybrid lean experiment, `Alt+F4` guard, city LOD/VCB defaults (`ANIM_LOD=1`, `LOD_CLASS_SCALE=1.5`). |
+| `3006101` | 2026-12-06 | **Non-Mult-4 BC Textures & Hotkeys:** CPU decode for non-multiple-of-4 BC textures (fixed ~200 failed creates/frame + black units), negative cache, `DEBUG_HOTKEYS` gate (`F3`/`F4`/`F6`/`F8`/`F9`). |
+| `8fc1ba6` | 2026-12-06 | **FIFO/Textures/SPU:** Fast FIFO state packets (`GCM_STATE_PACKET=1/2`), parallel `TEXCS` + `TEX_FAST_DECODE`, `VC_SWD+DRW` experiment, lifted `ovl 202`/`211` SPU misses, wired `ADAPT_LOD`, AVX2/MOVBE scaffold. |
+| `2761c6d` | 2026-12-06 | **Correctness & Pacing Fixes:** Fixed 30 FPS slow-mo `dt` clamp (`vm_base[0x008F8696u] = 1`), fixed `PRESENT_VSYNC=1` + `UI_FPS_CAP=60` double-pacing, disabled `ANIM_LOD=0` & `ADAPT_LOD=0`, switched to hardware `VC_WW=1`, elevated `SPURS inst1 w3`, FSR Native AA auto-enable. |
+| `c1d93dd` | 2026-12-06 | **Hardware Replay & Scheduling:** Wired `DRW=1` replay memo onto hardware-exact `VC_WW=1` (`MEM_WRITE_WATCH`), AVX2 `vc_ib_fill()` FastKey index fill, restored full 16-thread CPU scheduling (`PS3_AUDIOCORE_MIN_CPUS=20`). |
+| `b018dce` | 2026-12-06 | **Memory/Polling/LOD Tiers:** Doubled `VCACHE_MB=1536`, added `442B80:16` to `LWCOND_SITE_POLL`, added per-tier `LOD_CLASS_SCALES="0.67,0.75,0.82,0.92,1.0,1.0"`, tested `SPURS_INST1_NAP=1`. |
+| `ea8803d` | 2026-12-06 | **Audio Hotfix:** Restored `SPURS_INST1_NAP=0` and `s_freq / 500` after `SPURS_INST1_NAP=1` caused audio choppiness. |
+| `09d691d` | 2026-12-06 | **16-CPU SPURS + VP Runs + MEMLEAN:** Precomputed `vp_record_cb()` constant runs (`VPVSEntry::crun_*`) + stacked WC viewport epilogue flush, `VCB_CMP=0`, extended `ppu_memacc_v243.py` `--list=ALL` across all 27,305 lifted PPU functions (`PORT_PPU_MEMLEAN=ALL`), added `PORT_CPU_ARCH=znver3`. |
+| `e6395ed` | 2026-12-06 | **`SRV_ALIAS` & `TEXCS` Bit-Scan:** Extended `SRV_ALIAS` across shadow-receiving draws (`zeta_off`/`shkey`), eliminated ~25k unused `CreateShaderResourceView(NULL)` calls/frame (`fp_tex_mask`), cached `srv_heap` base handle, `__builtin_ctz` bit-scans in `tcs_scan_publish`. |
+| `6c9c95e` | 2026-12-06 | **Explosion Audio Un-Starve:** Restored `v241a_lean()` `lim = 17` (`0x20|0x02|0x01` masked) after `lim = 12` allowed 50+ spinning lane workers to starve `cellAudio`. *(Paired with fresh 113.4 MB Zen 3 `PORT_PGO` rebuild.)* |
+| `5e1d337` | 2026-12-06 | **SPU/RSX Hot-Helper Inlining:** Inlined `spu_img_restore`, `g_spu_ovl_fast_skip`, `ctx->mfc_cached`, and 3 `spu_coh_is_reserved` sites; added 256-bit `s_off_rt_bloom` filter, cached `samp_table_for_draw()`, bit-scanned `dr_cube_mask()`. |
+| `064f6c4` | 2026-12-06 | **TEX_WW / Surgical w6 Spin / Stretch:** Added `TEX_WW` (later reverted), surgical `w6`-only `60 us` `spurs_lane_spin_us_for()`, enabled `AUDIO_STRETCH=1` (`1.25`). |
+| `4cb017b` | 2026-12-06 | **Revert `TEX_WW` + DLL Telemetry:** Removed regressed `TEX_WW` (`rsx_d3d12_backend.c`), added external DLL module resolution to `[TELEM-CPU]` (`ppu_loader.cpp`). |
+| `a1fbf6d` | 2026-12-06 | **High-Res Audio Waitable Timer:** Replaced 98%-CPU QPC spin in `audio_precise_wait_win32.h` and `cellAudio.c` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, restored `AUDIO_STALL_MAX=24`, set `PS3_AUDIOCORE_MIN_CPUS=16`. |
+| `300a063` | 2026-12-06 | **Ahead-Slot Audio Resync Experiment:** Added `audio_find_ahead_ready()` + `AUDIO_STALL_MAX=2` *(immediately reverted in `f3871c5` after backwards-wrap `d=7` regression)*. |
+| `f3871c5` | 2026-12-06 | **Clean Audio + `brbDriver` Poll Cap:** Reverted `cellAudio.c` to `a1fbf6d`, moved `PS3_USLEEP_CAP` ahead of `PS3_AUDIO_PRECISE_WAIT` in `sys_timer.c`, enabled `PS3_USLEEP_CAP=0055AFDC:250` and `AUDIO_STALL_MAX=8`. |
+
+---
+
+## 3. What Worked (Verified Gains & Fixes Active in `Play inFamous.cmd`)
+
+- **Clean Audio Pipeline — Zero Stutter & Zero Cutoffs (`d83aba0`, `2761c6d`, `a1fbf6d`, `f3871c5`):**
+  - Replaced `audio_precise_wait_1ms()` / `audio_sleep_short()` 98%-CPU `TIME_CRITICAL` QPC busy-spin with Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (`audio_precise_wait_us()`): cut `audio_mix_thread_func` from **`98%` to `< 2%` CPU**, dropping total process CPU from `1009–1027%` to **`845–886%`** and freeing a full Zen 3 core.
+  - Enabled `PS3_AUDIOCORE_MIN_CPUS=16` (1 dedicated physical core for `w3` mixer), `PS3_USLEEP_CAP=0055AFDC:250` (cut `brbDriver` poll wait time in half: `1.13 ms -> 0.54 ms`), and `AUDIO_STRETCH=1` (`AUDIO_STRETCH_MAX=1.25`) + `AUDIO_STALL_MAX=8`.
+  - **Verified in real play (`Play inFamous.cmd`):** audio is clean with no lag and no cutoffs.
+- **Engine Timing & Visual Correctness (`3006101`, `2761c6d`, `c1d93dd`):**
+  - Fixed 30 FPS slow-motion `dt` clamp (`vm_base[0x008F8696u] = 1`) and `PRESENT_VSYNC=1` + `UI_FPS_CAP=60` double-pacing.
+  - CPU-decoded non-multiple-of-4 BC textures (fixed ~200 failed D3D12 texture creates/frame and black units).
+  - Wired `DRW=1` batch replay (`90–91%` replay) onto hardware `MEM_WRITE_WATCH` (`VC_WW=1`), eliminating fast-movement texture flickering.
+- **Renderer, SPU & PPU Compiler Passes (`09d691d`, `e6395ed`, `5e1d337` + Zen 3 PGO):**
+  - `SRV_ALIAS` across shadow-receiving draws raised alias cache hits **`84.6% -> 89.0%`**, cutting `srv` binding time `7.0–8.5 ms -> 3.0–5.0 ms` and `render_frame` `18–20 ms -> 12–16 ms`.
+  - Inlined `spu_img_restore`, `mfc_cached`, `spu_coh_is_reserved`, and `g_spu_ovl_fast_skip`, cutting `w6` busy run duration **`375 us -> 226–235 us` (`-38%`)**.
+  - Rewrote all **27,305** lifted PPU functions with `MEMLEAN=ALL`, compiled with ThinLTO + `-march=znver3` + 113.4 MB gameplay `enhanced-znver3.profdata`.
+
+---
+
+## 4. What Did NOT Work / Was Reverted (Do Not Repeat)
+
+- **`SPURS_INST1_NAP=1` (`b018dce`, reverted in `ea8803d`):** Caused subtle audible audio choppiness. Keep `SPURS_INST1_NAP=0`.
+- **`VC_SWD=1` Software Dirty Watch (`8fc1ba6`, replaced by `VC_WW=1` in `2761c6d`):** Missed FIOS/PPU writes, causing severe fast-movement texture flickering.
+- **`ANIM_LOD=1` & `ADAPT_LOD=1` (`c5c38dd`/`8fc1ba6`, disabled in `2761c6d`):** Halved animation rate to 30 Hz and pulled draw distance below PS3 `1.0x`.
+- **Reserving Multiple Physical Cores on 16-Thread CPU (`2761c6d`, `Profile MainCore.cmd`):** Locking `main` + `w3` (leaving only 6 cores for FIFO, render, and SPU pools) slowed heavy traversal down (`28–30.5 ms/frame`). Keep only `PS3_AUDIOCORE_MIN_CPUS=16` (1 reserved core for `w3`) until SPU/RSX thread count drops.
+- **`v241a_lean()` `lim = 12` on 16-Thread CPUs (`09d691d`, reverted in `6c9c95e`):** Let 50+ SPU lane workers busy-spin and starve audio during explosions.
+- **`TEX_WW` Write-Watch Texture Checksum Skip (`064f6c4`, reverted in `4cb017b`):** Skipped only `29 / 1,041` textures/frame (`s_ww_done == s_ww_epoch` rarely matched) while tripling `VC_WW` polled memory (`70 MB -> 225 MB`).
+- **`audio_find_ahead_ready()` + `AUDIO_STALL_MAX=2` (`300a063`, reverted in `f3871c5`):** When the 8-slot ring emptied, jumping ahead caught the next freshly written slot (`d=7` backwards wrap), looping `stalled 2 -> skipped 7` and producing severe crackling and slow-mo (`137.7 blocks/s`).
+- **`Profile inFamous.cmd` Self-Inflicted Audio Mutes:** `PS3_PROF_MAIN=2` + `PS3_TELEM=1` uses `SuspendThread` across all 44 SPU threads every 10 s, causing 0.5–1 s audio mutes only while profiling.
+
+---
+
+## 5. Current Verified Bottleneck Profile — The 3-Way 27 ms Wall
+
+Despite the audio fixes and incremental speedups, **normal open-city traversal still averages ~36–40 FPS (`25–28 ms/frame`) with dips to ~32 FPS** (`55–60 FPS` only in alleys/sky). Resolving `[PROF-FN]` symbols from `profile.err.log:7453–7457` (**16,000–18,240 draws/frame** at `LOD_CLASS_SCALE=1.5` = `2.25x` console area) proves **three separate CPU threads are all hitting 20–27 ms simultaneously**:
+
+| Wall Thread | Frame Time (36 FPS Cap) | Exact Proven Breakdown (`profile.err.log` + `.map`) |
+| :--- | :--- | :--- |
+| **1. RSX FIFO Thread** | **`27.32 ms/frame`** | `d3d12_draw_indexed_one` (`39.4%`, ~10.7 ms) + `gcm_rsx_process_fifo_unlocked` & `rsx_process_method` (`19.2%`, ~5.2 ms) + `vp_record_cb` (`14.9%`, ~4.1 ms) + `XXH3`/`vc_lookup`/`vib_build` (`9.8%`, ~2.7 ms). |
+| **2. D3D12 Render Thread (`rf exec`)** | **`20.55 ms/frame`** | `tex` bind/checksum checks (`7.00 ms/frame`, 63k binds & ~1,000 CPU texture hashes/frame + 3 `TEXCS` threads) + `~13.55 ms/frame` serial recording of 17,000 draws onto **one** D3D12 command list. |
+| **3. PPU Main Thread + SPU `w6`** | **`27.63 ms/frame`** | `12.01 ms/frame` (**47%**) waiting (`func_0041FC38` `29.9%` + `sys_timer_usleep` `8.7%`) on **SPU `w6` world-cull** (`jobmod_50f371dc382d`, `jobmod_2e6aac472eee`, `jobmod_e8de8458194f`) + **`15.62 ms/frame`** in ~600 lifted PowerPC functions (`func_00287058` `5.8%`, plus prologue/epilogue guest-stack saves and call-boundary `ctx->gpr` spills). |
+| **GPU (`RTX 4060`)** | **`0.03 ms` wait** | GPU busy time ~6.5–9 ms/frame (**~70% idle**). |
+
+**Why single-thread tweaks stopped moving FPS:** Because Wall 1 (`27.3 ms`), Wall 2 (`20.6 ms`), and Wall 3 (`27.6 ms`) run concurrently every frame, speeding up only one thread leaves frame rate pinned to whichever `27 ms` thread finishes last.
+
+---
+
+## 6. Architectural Overhaul Plan
+
+**Superseded by [PERF_PLAN.md](PERF_PLAN.md)** (measurement-first ordering). See [OVERHAUL_ROADMAP.md](OVERHAUL_ROADMAP.md) for the full technical comparison with `soyjxck/dod3-recomp`, `irnutsmurt/Cubic.Heroes`, and `otavix010/gow-ascension-pc`, plus the 4-stage architectural overhaul roadmap, scope, LOC, and time estimates.
