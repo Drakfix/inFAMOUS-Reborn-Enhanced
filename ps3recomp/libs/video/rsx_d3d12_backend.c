@@ -20,6 +20,9 @@
 #include "rsx_d3d12_backend.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
+#include "rsx_fifo_prof.h"
+#include "rsx_texchurn.h"
+#include "../spurs/spurs_twdecomp.h"
 #include "rsx_texture_layout.h"
 #include <stdio.h>
 #include <string.h>
@@ -884,6 +887,7 @@ static int samp_table_get(const u32* keys)
 }
 static int samp_table_for_cur(void)
 {
+    RSX_FIFO_SCOPE(FIFO_PIPELINE);
     if (!s_d3d.samp_heap) return 0;
     u32 keys[16];
     for (int u = 0; u < 16; u++) keys[u] = s_d3d.cur_texs[u].set ? s_d3d.cur_texs[u].samp : 0u;
@@ -901,6 +905,7 @@ static u32 samp_key_norm(u32 k)
 static u32 s_cur_samp_gen = 1;
 static int samp_table_for_draw(const D3D12DrawRecord* dr)
 {
+    RSX_FIFO_SCOPE(FIFO_PIPELINE);
     if (!s_d3d.samp_heap) return 0;
     const u32 mask = dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu;
     static u32 s_std_gen = 0, s_std_mask = 0xFFFFFFFFu;
@@ -3435,6 +3440,7 @@ static int vp_get_vs_impl(const rsx_state* st)
 /* v225A: time vertex-shader misses (decompile + compile) on the FIFO thread */
 static int vp_get_vs(const rsx_state* st)
 {
+    RSX_FIFO_SCOPE(FIFO_PIPELINE);
     const u32 m0 = s_sf_vs_compiles; const unsigned long long t0 = hz_tsc();
     const int r = vp_get_vs_impl(st);
     if (s_sf_vs_compiles != m0) { hz_add(HZ_VS_TSC, (long long)(hz_tsc() - t0)); hz_add(HZ_VS_N, 1); }
@@ -5238,6 +5244,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                                           DXGI_FORMAT rtfmt, int exp32, u32 cmask, u32 cull,
                                           u32 cube_mask)
 {
+    RSX_FIFO_SCOPE(FIFO_PIPELINE);
     const u32 m0 = s_sf_pso_miss; const unsigned long long t0 = hz_tsc();
     ID3D12PipelineState* r = vp_get_fp_pso_impl(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, cube_mask);
     if (s_sf_pso_miss != m0) { const unsigned long long dt = hz_tsc() - t0;
@@ -5904,6 +5911,7 @@ static void tcs_kick(const D3D12DrawRecord* draws, u32 count, u32 stamp)
 }
 static void tcs_harvest(u32 g, u32 n)
 {
+    if (g_rsx_texchurn_active) rsx_texchurn_prefetched(n);
     TexCsJob* const a = s_tcj[g & 1u];
     tcs_run(g, 0);
     for (u32 k = 0; k < n; k++) {
@@ -6103,8 +6111,12 @@ static void tex_decode_d(void* dst, u32 dst_pitch, const u8* src, u32 w, u32 h, 
             (unsigned long long)n[1], tx[1] / 1e6, tsc[1] / tpus / 1000.0, tx[1] ? tsc[1] / tpus * 1000.0 / (double)tx[1] : 0.0, 10);
     }
 }
+static void texchurn_cached(int slot, u32 off, u32 bytes, int dense, int prefetched, int changed);
+static void texchurn_uploaded(int slot);
+
 static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
+    RSX_FIFO_SCOPE(FIFO_TEXTURE);
     const int _kg_k = kg_want_kbm();   /* v193: one read per call (bind check and stored checksum agree) */
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
@@ -6220,10 +6232,14 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
              * -- one per 900 bytes of a 1280x720 plane -- and can miss a frame
              * that changed little, showing a stale picture. */
             u32 cs;
-            if (!tcs_take(i, c->off, nb, face_stride, basef == 0x81, &cs))   /* v228 TEXCS: precomputed this frame? */
+            const int prefetched = tcs_take(i, c->off, nb, face_stride, basef == 0x81, &cs);
+            if (!prefetched)   /* v228 TEXCS: precomputed this frame? */
                 cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
                                      : tex_csum_faces(vm_base + c->off, nb, face_stride);
             if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
+            if (g_rsx_texchurn_active)
+                texchurn_cached(i, c->off, face_stride ? face_stride * 5u + nb : nb,
+                                basef == 0x81, prefetched, cs != c->csum);
             if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; if (!assoc) tex_assoc_note(hh, i, 0); return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
@@ -6943,6 +6959,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     t->cube = cube; t->face_stride = face_stride; t->used = 1; t->lru = s_tex_frame;
     if (assoc) tex_hash_link(slot, hh); else tex_assoc_note(hh, slot, 0);
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
+      if (g_rsx_texchurn_active) texchurn_uploaded(slot);
       t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
                                        : tex_csum_faces(vm_base + off, nb, face_stride);
       if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM; }   /* v193: same rule as the bind check */
@@ -7448,6 +7465,7 @@ static int fpr_fast_on(void)
 }
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
+    RSX_FIFO_SCOPE(FIFO_CONSTANTS);
     if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_d3d.vp_cb_mapped || !st || slot >= s_max_draws) return;
@@ -8230,6 +8248,7 @@ static u32 s_dsrv_base = DRAW_SRV_BASE;   /* v225A: per-draw window base of the 
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
+    RSX_FIFO_SCOPE(FIFO_PIPELINE);
     static int dd = -1;
     if (dd < 0) { const char* e = getenv("SRV_DEDUPE"); dd = (e && *e == '0') ? 0 : 1; }
     if (dd && !s_bis_nosrvdd && heap_slot >= DRAW_SRV_BASE &&
@@ -9106,7 +9125,7 @@ static int hz_cmp_f(const void* a, const void* b) { const float x = *(const floa
  * late because of an earlier GPU wait). rf-sat = render thread idle < 0.5 ms (its cycle fills the frame). */
 #include "rsx_bench_telem.h"
 
-static void v243c_rfbound_report(int phase, int n, int nM, int nD, int nF, int nS, const double a[12], double ms)
+static void v243c_rfbound_report(int phase, int n, int nM, int nD, int nF, int nS, const double a[12], double ms, unsigned long long draws)
 {
     extern volatile int g_abx;
     fprintf(stderr, "[RFBOUND] v243C %d world frames: main-bound %d | rsx-direct %d | fifo-walk %d | rf-saturated %d | means ms: frame %.2f"
@@ -9119,18 +9138,20 @@ static void v243c_rfbound_report(int phase, int n, int nM, int nD, int nF, int n
         fprintf(stderr, "[RFBOUND2] v243C per frame: %.1f put stores, %.2f fence waits (backlog %.1f KB, %.2f ms after the last put), ACQUIRE spins %.2f = %.3f ms (%.3f ms while main waits)%c",
                 d2[0] / (double)n, d2[1] / (double)n, d2[1] ? d2[2] / 1024.0 / d2[1] : 0.0, d2[1] ? d2[3] * ms / d2[1] : 0.0,
                 d2[6] / (double)n, d2[4] * ms / (double)n, d2[5] * ms / (double)n, 10);
-        fprintf(stderr, "[RFBOUND3] v243C walker per put: %.2f puts drained/frame, put -> drained %.2f ms, inside the FIFO walk %.2f ms%c",
-                d2[10] / (double)n, d2[10] ? d2[8] * ms / d2[10] : 0.0, d2[10] ? d2[9] * ms / d2[10] : 0.0, 10);
+        fprintf(stderr, "[RFBOUND3] v243C walker per put: %.2f puts drained/frame, put -> drained %.2f ms, inside the FIFO walk %.2f ms"
+                        " | phase %d frames %d puts %lld walk_total_ms %.6f draws %llu%c",
+                d2[10] / (double)n, d2[10] ? d2[8] * ms / d2[10] : 0.0, d2[10] ? d2[9] * ms / d2[10] : 0.0, phase, n, d2[10], d2[9] * ms, draws, 10);
     }
 }
 
-static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, double idle, double fw, double fg, double tw)
+static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, double idle, double fw, double fg, double tw, u32 draws)
 {
     extern volatile long long g_v243c_fence_qpc[8]; extern int v243c_rfbound_on(void);
     extern volatile int g_ab_phase;
     if (!v243c_rfbound_on()) return;
     static LARGE_INTEGER qf; static long long last[8]; static int init = 0, n = 0, nM = 0, nD = 0, nF = 0, nS = 0;
     static double a[12];
+    static unsigned long long draw_total;
     if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
     double q[8], fence = 0;
     for (int k = 0; k < 8; k++) { const long long v = g_v243c_fence_qpc[k]; q[k] = (double)(v - last[k]) * 1000.0 / (double)qf.QuadPart; last[k] = v; fence += q[k]; }
@@ -9138,9 +9159,10 @@ static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, do
     static int batch_phase;
     const int phase = g_ab_phase;
     if (ps3_bench_telem() && phase != batch_phase) {
-        if (n) v243c_rfbound_report(batch_phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart);
+        if (n) v243c_rfbound_report(batch_phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart, draw_total);
         batch_phase = phase;
         n = nM = nD = nF = nS = 0;
+        draw_total = 0;
         memset(a, 0, sizeof a);
         return;  /* The interval since the previous frame crossed the phase boundary. */
     }
@@ -9149,9 +9171,11 @@ static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, do
     if (idle < 0.5) nS++;
     const double v[12] = { frame_ms, fence, q[2], q[5], q[6], q[1] + q[3] + q[4] + q[0] + q[7], fw, fg, rf_ms, gpu_ms, idle, tw };
     for (int k = 0; k < 12; k++) a[k] += v[k];
+    draw_total += draws;
     if (++n == 300) {
-        v243c_rfbound_report(phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart);
+        v243c_rfbound_report(phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart, draw_total);
         n = nM = nD = nF = nS = 0;
+        draw_total = 0;
         memset(a, 0, sizeof a);
     }
 }
@@ -9184,13 +9208,14 @@ static void hz_frame_report(double frame_ms, double rf_ms, double gpu_ms, u32 dr
     double fg = s_rf_gpuwait_ms - fifo_g0; if (fg < 0) fg = s_rf_gpuwait_ms; fifo_g0 = s_rf_gpuwait_ms;
     double twn = 0; for (int i = 0; i < 17; i++) twn += (double)g_fr_tw_us[i];
     const double tw = (twn - tw0) / 1000.0; tw0 = twn;
+    spurs_twdecomp_frame(g_ab_phase, draws >= 500, tw);
     const unsigned fl = cellGcm_flip_request_count(); const unsigned flips = fl - flips0; flips0 = fl;
     if (draws < 500) return;   /* world frames only, like [FRAME78] */
     const double pso = d[HZ_PSO_TSC] * tms, tex = d[HZ_TEX_TSC] * tms, vs = d[HZ_VS_TSC] * tms;
     const double io = (d[HZ_FS_MAIN_TSC] + d[HZ_FIOS_MAIN_TSC]) * tms;
     double rcpu = rf_ms - pso - tex; if (rcpu < 0) rcpu = 0;
     double idle = frame_ms - gpu_ms - rf_ms; if (idle < 0) idle = 0;
-    v243c_rfbound_frame(frame_ms, rf_ms, gpu_ms, idle, fw, fg, tw);   /* v243C RFBOUND (no-op unless RFBOUND=1) */
+    v243c_rfbound_frame(frame_ms, rf_ms, gpu_ms, idle, fw, fg, tw, draws);   /* v243C RFBOUND (no-op unless RFBOUND=1) */
     double c[HC_N]; c[HC_GPU] = gpu_ms; c[HC_RCPU] = rcpu; c[HC_PSO] = pso; c[HC_TEX] = tex; c[HC_VS] = vs; c[HC_IO] = io; c[HC_TW] = tw;
     c[HC_GUEST] = gmax; c[HC_FIFO] = idle;
     int cls = -1;
@@ -9616,8 +9641,12 @@ static void gq_frame_end(void)
     if (s_gq_n[p]) s_d3d.cmd_list->lpVtbl->ResolveQueryData(s_d3d.cmd_list, s_gq_heap, D3D12_QUERY_TYPE_TIMESTAMP,
                                                            (UINT)(p * GQ_N), s_gq_n[p], s_gq_rb, (UINT64)p * GQ_N * 8);
 }
+static void texchurn_cleanup(int *scope) { (void)scope; rsx_texchurn_end(); }
+
 static void render_frame_exec(void)
 {
+    __attribute__((cleanup(texchurn_cleanup))) int texchurn_scope = 1;
+    rsx_texchurn_begin(s_rf_count);
     double _rf0 = perf_on() ? perf_now() : 0.0;
     rft_start();
     u32 fi = s_d3d.frame_index;
@@ -12010,6 +12039,7 @@ static void framesig_note(void);
 static u32 s_fflip_presented;   /* v237A FLIP_FIFO_BOUNDARY (tentative; defined with s_clear_presents) */
 static void render_frame(void)
 {
+    RSX_FIFO_SCOPE(FIFO_OTHER);
     { extern unsigned cellGcm_flip_request_count(void);   /* v102c frame watchdog bookkeeping */
       framesig_note();
       s_fs_rf_calls++; s_fs_rf_tick = GetTickCount64(); s_fs_flip_at_rf = cellGcm_flip_request_count();
@@ -12665,6 +12695,7 @@ static int vf_fast_on(void)
 }
 static void vf_plan(const rsx_state* st)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     extern uint8_t* vm_base;
     s_vf_ok = 0;
     if (!vf_fast_on() || !st) return;
@@ -13204,6 +13235,7 @@ static int vib_range_on(void)
 }
 static u32 vib_build(const rsx_state* st, const u32* L, u32 n, VPSlot* out, u32* ib, u32 bias)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     if (vib_range_on() && n && va_on() > 0 && s_vf_ok && !st->imm_active) {   /* v46 */
         u32 mn = 0xFFFFFFFFu, mx = 0;
         for (u32 j = 0; j < n; j++) { u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
@@ -13268,6 +13300,7 @@ static int vc_seq_on(void);
 static inline void vc_pf_lines(const u8* p, u32 lines);
 static void read_guest_indices(const rsx_state* st, u32 first, u32 n, u32* dst)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     extern uint8_t* vm_base;
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     int local = ((st->index_array_dma & 0xF) == 0);
@@ -13593,6 +13626,7 @@ static u32 read_guest_index(const rsx_state* st, u32 k)
 /* Indexed variants of the VP-path uploads. */
 static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled && !state->imm_active) return 0;   /* immediate-mode draws (rsx_state.imm_verts) disable every array on purpose */
@@ -13634,6 +13668,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
 
 static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     extern uint8_t* vm_base;
     s_req_verts += count; s_req_draws++;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
@@ -13856,6 +13891,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
  * octopus tentacles -- are indexed strips. */
 static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count, int fan)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled && !state->imm_active) return 0;   /* immediate-mode draws (rsx_state.imm_verts) disable every array on purpose */
@@ -13934,6 +13970,7 @@ static void rec_zeta(D3D12DrawRecord* dr)
 static u32 phase_fix_prepare(u32 first, const char* path);   /* v172, below */
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
+    RSX_FIFO_SCOPE(FIFO_OTHER);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
      * to draw" in the same run. */
@@ -13975,6 +14012,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             u32 rec = s_d3d.vp_vb_offset, rec_chunk = s_vpc_cur;
             u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
             if (emitted && s_d3d.draw_count < s_max_draws) {
+                RSX_FIFO_SCOPE(FIFO_RECORD);
                 D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
                 dr->vb_byte_offset = rec;
                 dr->vb_chunk       = rec_chunk;
@@ -14110,6 +14148,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             if (c) { d3d12_draw_arrays(ud, primitive, first - c, count + c); return; }
         }
         if (emitted && s_d3d.draw_count < s_max_draws) {
+            RSX_FIFO_SCOPE(FIFO_RECORD);
             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
             dr->vb_byte_offset = rec;
             dr->vb_chunk       = rec_chunk;
@@ -14438,6 +14477,49 @@ void rsx_ww_bump(void) { s_ww_epoch++; }
  * page-table entries: 3.5 ms). A chunk enters the set when a batch identity is stored with it; its first poll then
  * reports everything written since the start -> the identities using it look dirty once (conservative). */
 static u8 s_ww_used[4096];
+
+/* Read-only shadow of the reverted texture check. Never enroll texture pages
+ * in the live vertex tracker. The oracle is the checksum actually consumed. */
+static struct { u32 generation, offset, bytes, stamp; int phase; } s_tc_shadow[VP_TEX_SLOTS];
+
+static void texchurn_uploaded(int slot)
+{
+    const u32 generation = s_ww_g;
+    s_tc_shadow[slot].generation = generation + 1u;
+    s_tc_shadow[slot].offset = s_d3d.vp_tex[slot].off;
+    s_tc_shadow[slot].bytes = 0;
+    s_tc_shadow[slot].phase = g_ab_phase;
+    s_tc_shadow[slot].stamp = s_tex_frame;
+    rsx_texchurn_fresh();
+}
+
+static void texchurn_cached(int slot, u32 off, u32 bytes, int dense, int prefetched, int changed)
+{
+    const int phase = g_ab_phase;
+    const u32 gen = s_ww_g;
+    const LONG epoch = s_ww_epoch;
+    const LONG done = s_ww_done;
+    const u32 verified = s_tc_shadow[slot].generation;
+    const int eligible = !dense && bytes && (u64)off + bytes <= (1ull << 32);
+    int clean = eligible && done == epoch && s_ww_on == 1 && s_ww_gen &&
+        s_tc_shadow[slot].phase == phase && s_tc_shadow[slot].offset == off &&
+        (!s_tc_shadow[slot].bytes || s_tc_shadow[slot].bytes == bytes) &&
+        s_tc_shadow[slot].stamp + 1 == s_tex_frame && verified > s_ww_all && verified <= gen;
+    if (clean) {
+        const u32 first = off >> 12, last = (u32)(((u64)off + bytes - 1u) >> 12);
+        for (u32 page = first; page <= last; page++) {
+            if (!s_ww_used[page >> 8] || s_ww_gen[page] >= verified) { clean = 0; break; }
+        }
+        clean = clean && gen == s_ww_g && epoch == s_ww_epoch && done == s_ww_done;
+    }
+    s_tc_shadow[slot].generation = gen + 1u;
+    s_tc_shadow[slot].offset = off;
+    s_tc_shadow[slot].bytes = bytes;
+    s_tc_shadow[slot].phase = phase;
+    s_tc_shadow[slot].stamp = s_tex_frame;
+    rsx_texchurn_check(prefetched, changed, clean, eligible, done != epoch);
+}
+
 /* v220 VC_WSRC=1 (DIAGNOSTIC, needs VC_WW=1 + VC_FASTKEY=1, phase 0):
  * WHO writes the pages that hold vertex-source bytes? Every dirty page the write-watch poll reports inside a page that
  * a fast-path batch reads is counted as "SPU" when an SPU DMA PUT landed in it during this or the previous poll
@@ -14722,6 +14804,7 @@ static int vc_succ_on(void)
 }
 static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     s_sc_cur = NULL;   /* v221C */
     if (!s_vf_ok || st->imm_active || !n) return 0;
     const u32 stride = VP_VERT_STRIDE;
@@ -15486,6 +15569,7 @@ static int drw_regions(const u32* L, u32 n, u64* key_out, const u8** lo, u32* le
 /* Before the batch's indices are read: the memo slot for this identity and whether it can be replayed. */
 static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u64* id_out, u64* ih_out, int* hit_out)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     u32 isz; const u8* p = drw_idx_ptr(st, first, &isz);
     const u64 id = vc_mix(vc_mix(vc_mix(drw_plan_id(), (u64)(uintptr_t)p), ((u64)first << 32) | n), isz);
     const u32 ix = vc_slot(id) & (DRW_N - 1);
@@ -15537,6 +15621,7 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u64* id_out, u64
 /* Replay: same side effects as a vc_lookup hit (entry stamped, stats) + last frame's absolute indices. */
 static void drw_emit(DrwEnt* d, u32* ib, u32* span_out)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     const int e = d->e;
     s_vc_ent[e].last = s_frame_no;
     if (vc_lru_exact()) { VcEnt* x = &s_vc_ent[e]; if (s_vc_lru_head[x->cls] != e) { vc_lru_unlink(e); vc_lru_front(e); } }
@@ -15627,6 +15712,7 @@ static int dc_reuse_on(void)
 
 static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count)
 {
+    RSX_FIFO_SCOPE(FIFO_OTHER);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
      * to draw" in the same run. */
@@ -15660,6 +15746,7 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
     /* v30d VTX_INDEXED (see vib_build). */
     u32 ib_rec = 0, ib_n = 0; int ib_mode = 0;
     {
+        RSX_FIFO_SCOPE(FIFO_VERTEX);
         const rsx_state* st = s_d3d.current_rsx_state;
         int par = s_d3d.vp_parity;
         if (vtx_indexed_on() && st &&
@@ -15804,6 +15891,7 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
         }
     }
     if (emitted && s_d3d.draw_count < s_max_draws) {
+        RSX_FIFO_SCOPE(FIFO_RECORD);
         D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
         dr->vb_byte_offset = rec;
         dr->vb_chunk       = rec_chunk;
@@ -15921,6 +16009,7 @@ static int dc_maxb(void)
 }
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
+    RSX_FIFO_SCOPE(FIFO_VERTEX);
     if (count <= 256u) { d3d12_draw_indexed_one(ud, primitive, first, count); return; }
     const rsx_state* st = s_d3d.current_rsx_state;
     s_dc_runs++; s_dc_idx += count;
@@ -16021,6 +16110,7 @@ static void dc_report(void)
 
 static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
 {
+    RSX_FIFO_SCOPE(FIFO_TEXTURE);
     (void)ud;
     extern uint8_t* vm_base;
     extern u32 cellGcmResolveOffset(u32);

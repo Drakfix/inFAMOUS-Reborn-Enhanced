@@ -22,6 +22,7 @@
  * base; spu_indirect_branch intercepts them (ctx->policy_mode) and HLEs the
  * kernel side: select = "no contention, keep running", exit = end of run.
  */
+#include "../../libs/spurs/spurs_twdecomp.h"
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #include "spu_context.h"
 #include "spu_workload.h"
@@ -594,7 +595,13 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (lp_on && lcpu_on()) lcpu_begin(&lcpu_c0, &lcpu_t0, &lcpu_cpu0);
     extern int w6tl_wid; extern void w6tl_run(int lane, unsigned long long t0, int busy);   /* v246 W6TL diagnostic */
     const unsigned long long w6tl_t0 = ((int)wid == w6tl_wid) ? w6tl_qpc() : 0;
+#ifdef _WIN32
+    const int twdiag = spurs_twdecomp_lane_enter(wid);
+#endif
     const int pm_halted = spu_run_with_halt(entry, ctx);
+#ifdef _WIN32
+    if (twdiag) spurs_twdecomp_lane_leave(wid);
+#endif
     if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
     if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph(-1); }

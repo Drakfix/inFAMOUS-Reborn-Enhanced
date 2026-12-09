@@ -9,6 +9,7 @@
  * callbacks, those can be invoked through the task submission path.
  */
 
+#include "spurs_twdecomp.h"
 #include "../video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
 #include "cellSpurs.h"
 #include "../../runtime/platform/win32_compat.h"
@@ -3826,6 +3827,86 @@ static inline void w16p_end(void) { if (s_w16p_mode > 0 && g_active_ctx && g_act
 static inline void w16p_begin(int wid) { (void)wid; }
 static inline void w16p_end(void) {}
 #endif
+#ifdef _WIN32
+/* The CTaskMgr wait uses row 3 of its workload argument. BatchJobList
+ * uses four sublists. The packed word at the start of each row holds
+ * published and claimed tickets (the same row observed by BJDIAG). */
+static SPU_PM_TLS struct {
+    int phase, wid, attributed, category, active, main;
+    unsigned arg, samples;
+    long long last, us[TW_BUCKETS];
+} t_twdiag;
+
+static int twdiag_poll_state(void)
+{
+    const unsigned wid = (unsigned)t_twdiag.wid;
+    if (spurs_twdecomp_lane_running(wid)) return TW_EXEC;
+    if (!t_twdiag.arg) return TW_UNKNOWN;
+    const u32 ea = s_workloads[wid].spurs_ea;
+    if (!ea || !s_workloads[wid].in_use) return TW_UNKNOWN;
+    if (*(volatile u8 *)(vm_base + ea + SPURS_WKL_READY1 + wid) ||
+        (vm_read32(ea + SPURS_WKL_SIGNAL1) & (0x80000000u >> wid))) return TW_PICKUP;
+    for (unsigned row = wid == 2 ? 0 : 3; row < 4; row++) {
+        const u32 counter = vm_read32(t_twdiag.arg + 0x40 + 16 * row);
+        const u16 outstanding = (u16)((counter >> 16) - (counter & 0xffffu));
+        if (outstanding && outstanding < 0x8000u) return TW_PICKUP;
+    }
+    return TW_IDLE;
+}
+
+static void twdiag_begin(void)
+{
+    t_twdiag.active = 0;
+    if (!spurs_twdecomp_enabled()) return;
+    const int phase = g_ab_phase;
+    if (!bench_diag_phase_on(phase)) return;
+    t_twdiag.active = 1;
+    t_twdiag.phase = phase;
+    t_twdiag.samples = 0;
+    t_twdiag.last = t_tw_t0;
+    memset(t_twdiag.us, 0, sizeof t_twdiag.us);
+    t_twdiag.main = g_active_ctx && g_active_ctx->thread_id == 1;
+    int wid = t_twdiag.main ? (t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_wait()) : 16;
+    /* The existing BatchJobList hook identifies the otherwise unmatched wait
+     * by its call site. Do not map arbitrary unmatched waits to w2. */
+    if (t_twdiag.main && g_active_ctx->lr == 0x00287530u) wid = 2;
+    t_twdiag.wid = wid >= 0 && wid <= 16 ? wid : 16;
+    t_twdiag.attributed = wid == 2 || wid == 6 || wid == 9;
+    t_twdiag.arg = 0;
+    if (t_twdiag.attributed && s_workloads[wid].in_use) {
+        const u32 ea = s_workloads[wid].spurs_ea;
+        if (ea) {
+            const u64 arg = vm_read64(ea + SPURS_WKL_INFO1 + (u32)wid * SPURS_WKL_INFO_SZ + 8);
+            const u32 low = (u32)arg;
+            if (low >= 0x10000u && low < 0xEFFFFF80u) t_twdiag.arg = low;
+        }
+    }
+    t_twdiag.category = !t_twdiag.main ? TW_NONMAIN : !t_twdiag.attributed ? TW_OTHER : twdiag_poll_state();
+}
+
+static void twdiag_sample(void)
+{
+    const long long now = tw_now_us();
+    t_twdiag.us[t_twdiag.category] += now - t_twdiag.last;
+    t_twdiag.last = now;
+    t_twdiag.category = twdiag_poll_state();
+}
+
+static void twdiag_end(long long now)
+{
+    if (!t_twdiag.active) return;
+    /* Keep remainders for coverage, but do not interpret a cross-phase wait. */
+    if (t_twdiag.phase != g_ab_phase && t_twdiag.attributed) {
+        memset(t_twdiag.us, 0, sizeof t_twdiag.us);
+        t_twdiag.us[TW_UNKNOWN] = now - t_tw_t0;
+    } else {
+        t_twdiag.us[t_twdiag.category] += now - t_twdiag.last;
+    }
+    spurs_twdecomp_add((unsigned)t_twdiag.wid, t_twdiag.us);
+    t_twdiag.active = 0;
+}
+#endif
+
 void ps3_taskwait_begin(void)
 {
     bj_begin();   /* v202 */
@@ -3834,6 +3915,9 @@ void ps3_taskwait_begin(void)
     g_spurs_tw_open_us = t_tw_t0;
     t_tw_marked = 0; t_tw_k = 0; t_tw_adapt_scans = t_tw_adapt_pauses = 0;
     t_tw_wid = spu_laneprof_on() ? tw_wid_of_wait() : -1;   /* v97f [TWCUR] */
+#ifdef _WIN32
+    twdiag_begin();
+#endif
     if (s_w16p_mode != 0) w16p_begin(t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_wait());   /* v241A W16PROF */
     if (t_tw_wid >= 0) {   /* v241A [TWSPLIT] */
         if (!s_tws_lim) { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
@@ -3862,6 +3946,10 @@ void ps3_taskwait_begin(void)
 void ps3_taskwait_spin(void)
 {
     s_tw_spins++;
+#ifdef _WIN32
+    if (__builtin_expect(t_twdiag.active && t_twdiag.attributed, 0) &&
+        (++t_twdiag.samples & 15u) == 0) twdiag_sample();
+#endif
     if (t_tws_t0) {   /* v241A [TWSPLIT] */
         const unsigned long long n = __rdtsc();
         if (n - t_tws_last <= s_tws_lim) t_tws_idle += n - t_tws_last;
@@ -3912,6 +4000,9 @@ void ps3_taskwait_end(void)
         InterlockedIncrement64(&s_tw_adapt_waits);
     }
     long long now = tw_now_us(), d = now - t_tw_t0;
+#ifdef _WIN32
+    twdiag_end(now);
+#endif
     if (t_tw_wid >= 0 && t_tw_wid <= 16) { g_fr_tw_us[t_tw_wid] += d; g_fr_tw_n[t_tw_wid]++; }   /* v113 */
     else { g_fr_tw_us[16] += d; g_fr_tw_n[16]++; }
     bj_end(d);   /* v202 */

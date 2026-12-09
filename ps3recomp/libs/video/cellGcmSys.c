@@ -9,6 +9,7 @@
  */
 
 #include "rsx_live_draw.h"
+#include "rsx_fifo_prof.h"
 #include "rsx_draw_engine.h"
 #include "cellGcmSys.h"
 #include "../../runtime/platform/win32_compat.h"
@@ -1734,10 +1735,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
     const int v243c_rb = v243c_rfbound_on();
     if (__builtin_expect(v243c_rb, 0)) {
         QueryPerformanceCounter(&v243c_q0);
+        const int old_open = s_v243c_open;
         if (put != s_v243c_put && put != s_fifo_getoff) {
             if (!s_v243c_open) { s_v243c_open = 1; s_v243c_t0q = g_v243c_last_put_qpc ? g_v243c_last_put_qpc : v243c_q0.QuadPart; s_v243c_busy = 0; }
             s_v243c_put = put;
         }
+        rsx_fifo_prof_begin(v243c_q0.QuadPart, !old_open && s_v243c_open, s_v243c_open);
     }
     static int s_draindbg = -1; if (s_draindbg < 0) s_draindbg = getenv("GCM_DRAINDBG") ? 1 : 0;   /* v180: cached */
     if (s_draindbg) {
@@ -1795,6 +1798,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
+    {
+    RSX_FIFO_SCOPE(FIFO_METHOD);
     while (s_fifo_getoff != put && budget-- > 0) {
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
@@ -2051,6 +2056,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
                     else if (m == 0x68u && vm_read32(la) != v) {
+                        RSX_FIFO_SCOPE(FIFO_OTHER);
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
              * ever writes would wedge the drain permanently, and RELEASE on
@@ -2502,6 +2508,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
         s_fifo_getoff += 4;                    /* unknown word: skip */
     }
+    } /* FIFO method loop */
 
     /* Walker watchdog. Everything above recovers from a *recognised* stall --
      * a branch we cannot take, a park the title abandoned. A walker that stops
@@ -2661,7 +2668,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (__builtin_expect(v243c_rb, 0)) {   /* v243C RFBOUND */
         LARGE_INTEGER q1; QueryPerformanceCounter(&q1);
         s_v243c_busy += q1.QuadPart - v243c_q0.QuadPart;
-        if (s_v243c_open && s_fifo_getoff == put) {
+        const int completed = s_v243c_open && s_fifo_getoff == put;
+        rsx_fifo_prof_end(q1.QuadPart, completed, s_v243c_busy);
+        if (completed) {
             g_v243c_st[8] += q1.QuadPart - s_v243c_t0q; g_v243c_st[9] += s_v243c_busy; g_v243c_st[10]++; s_v243c_open = 0;
         }
     }
