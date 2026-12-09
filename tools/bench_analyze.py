@@ -82,6 +82,7 @@ class Capture:
     checks: Counter = field(default_factory=Counter)
     issues: list = field(default_factory=list)
     fps_pairs: list = field(default_factory=list)
+    audio_pairs: list = field(default_factory=list)
     eligible_unpaired: int = 0
 
 
@@ -172,12 +173,16 @@ def read_capture(lines):
             stats.merge(audio[phase])
             fps.append(frames * 1000 / wall_ms)
         capture.fps_pairs.append(tuple(fps))
+        if audio[even].audio_ms and audio[odd].audio_ms:
+            capture.audio_pairs.append((audio[even], audio[odd]))
     capture.eligible_unpaired = len(eligible) - 2 * len(capture.fps_pairs)
     for parity, stats in enumerate(capture.phases):
         if not (stats.frames and stats.rf_frames and stats.audio_ms):
             capture.issues.append(f"Parity {parity} is missing paired ABFPS samples, RFBOUND, or phase-tagged audio")
     if len(capture.fps_pairs) < 2:
         capture.issues.append("At least two adjacent window pairs are required for a confidence interval")
+    if len(capture.audio_pairs) < 2:
+        capture.issues.append("At least two adjacent window pairs with audio are required")
     return capture
 
 
@@ -207,7 +212,7 @@ def metrics(phase):
     }
 
 
-def paired_fps(pairs):
+def paired_interval(pairs):
     differences = [on - off for off, on in pairs]
     if len(differences) < 2:
         return None
@@ -225,18 +230,26 @@ def paired_fps(pairs):
     return average, average - margin, average + margin, spread
 
 
-def audio_regressions(off, on):
-    off_minutes = off["Audio observed (s)"] / 60
-    on_minutes = on["Audio observed (s)"] / 60
-    worse = []
+def paired_audio(pairs):
+    results = {}
+    if len(pairs) < 2:
+        return results
     for name, threshold in AUDIO_THRESHOLDS.items():
-        extra_events = on[name] - off[name] / off_minutes * on_minutes
-        if extra_events >= 3 and extra_events / on_minutes > threshold:
-            worse.append(name)
-    return worse
+        rates = [
+            (off.audio_errors[name] * 60_000 / off.audio_ms,
+             on.audio_errors[name] * 60_000 / on.audio_ms)
+            for off, on in pairs
+        ]
+        extra_events = sum(
+            on.audio_errors[name] - off.audio_errors[name] * on.audio_ms / off.audio_ms
+            for off, on in pairs
+        )
+        interval = paired_interval(rates)
+        results[name] = (interval, extra_events >= 3 and interval[1] > threshold)
+    return results
 
 
-def verdict(capture, off, on, interval):
+def verdict(capture, off, on, interval, audio):
     if capture.issues:
         return "INVALID", []
     reasons = []
@@ -244,7 +257,7 @@ def verdict(capture, off, on, interval):
         reasons.append("paired FPS 95% CI lower bound is not above 0")
     if on["Frame p99 (ms)"] - off["Frame p99 (ms)"] > 0.5 + 1e-9:
         reasons.append("p99 rose by more than 0.5 ms")
-    if worse := audio_regressions(off, on):
+    if worse := [name for name, (_, regressed) in audio.items() if regressed]:
         reasons.append("audio error rates exceeded tolerance for " + ", ".join(worse))
     if sum(capture.checks.values()):
         reasons.append("CHECK mismatches")
@@ -267,7 +280,7 @@ def render(capture):
         table.append(
             f"| {name} | {format_value(left)} | {format_value(right)} | {format_value(delta, True)} |"
         )
-    interval = paired_fps(capture.fps_pairs)
+    interval = paired_interval(capture.fps_pairs)
     table.append(
         f"\nAdjacent 0/1 window pairs: {len(capture.fps_pairs)}. "
         f"Eligible windows without a partner: {capture.eligible_unpaired}."
@@ -290,11 +303,17 @@ def render(capture):
         )
     checks = ", ".join(f"{tag} {count}" for tag, count in sorted(capture.checks.items()))
     table.append(f"\nCHECK mismatches: {sum(capture.checks.values())}" + (f" ({checks})" if checks else ""))
-    status, reasons = verdict(capture, off, on, interval)
-    audio = "insufficient telemetry"
-    if off["Audio observed (s)"] and on["Audio observed (s)"]:
-        audio = "regressed" if audio_regressions(off, on) else "within tolerance"
-    table.append(f"Audio health: {audio}.")
+    audio = paired_audio(capture.audio_pairs)
+    status, reasons = verdict(capture, off, on, interval, audio)
+    audio_status = "insufficient telemetry"
+    if audio:
+        audio_status = "regressed" if any(regressed for _, regressed in audio.values()) else "within tolerance"
+        table.append(f"Paired audio error rates ({len(capture.audio_pairs)} pairs):")
+        for name, ((difference, lower, upper, _), _) in audio.items():
+            table.append(
+                f"- {name}: {difference:+.2f}/min, 95% CI [{lower:+.2f}, {upper:+.2f}]/min."
+            )
+    table.append(f"Audio health: {audio_status}.")
     table.extend(f"- {issue}" for issue in capture.issues)
     table.append(f"\n**Verdict: {status}**" + (f" ({', '.join(reasons)})" if reasons else ""))
     return "\n".join(table), status == "PASS"
@@ -317,6 +336,7 @@ def main():
             total.merge(phase)
         pooled.checks.update(capture.checks)
         pooled.fps_pairs.extend(capture.fps_pairs)
+        pooled.audio_pairs.extend(capture.audio_pairs)
         pooled.eligible_unpaired += capture.eligible_unpaired
         pooled.issues.extend(f"{path.name}: {issue}" for issue in capture.issues)
     if len(args.logs) > 1:

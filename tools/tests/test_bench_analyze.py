@@ -41,25 +41,26 @@ class BenchTest(unittest.TestCase):
         self.assertIn("**Verdict: PASS**", report)
 
     def test_paired_confidence_interval(self):
-        average, lower, upper, spread = bench.paired_fps([(30, 31), (32, 34), (28, 31)])
+        average, lower, upper, spread = bench.paired_interval([(30, 31), (32, 34), (28, 31)])
         self.assertEqual((average, spread), (2, 1))
         self.assertAlmostEqual(lower, -0.484138, places=5)
         self.assertAlmostEqual(upper, 4.484138, places=5)
-        self.assertIsNone(bench.paired_fps([(30, 31)]))
+        self.assertIsNone(bench.paired_interval([(30, 31)]))
 
     def test_retains_p99_gate_and_rejects_ci_touching_zero(self):
         capture = bench.read_capture(self.lines)
         off, on = map(bench.metrics, capture.phases)
         on["Frame p99 (ms)"] = off["Frame p99 (ms)"] + 0.5
-        self.assertEqual(bench.verdict(capture, off, on, (1, 0.001, 2)), ("PASS", []))
+        self.assertEqual(bench.verdict(capture, off, on, (1, 0.001, 2), {}), ("PASS", []))
         on["Frame p99 (ms)"] += 0.001
-        self.assertEqual(bench.verdict(capture, off, on, (1, 0, 2)), ("FAIL", [
+        self.assertEqual(bench.verdict(capture, off, on, (1, 0, 2), {}), ("FAIL", [
             "paired FPS 95% CI lower bound is not above 0", "p99 rose by more than 0.5 ms",
         ]))
 
     def test_fails_on_check_and_material_audio_regression(self):
         lines = [
-            row.replace("pads 1,", "pads 4,") if "phase 1 window_ms" in row else row
+            row.replace("pads 1,", "pads 4,") if "phase 1 window_ms" in row else
+            row.replace("pads 0,", "pads 4,") if "phase 3 window_ms" in row else row
             for row in self.lines
         ]
         capture = bench.read_capture([*lines, "[DEMO-CHECK] mismatch at 4", "[OTHER-CHECK] mismatch"])
@@ -68,12 +69,21 @@ class BenchTest(unittest.TestCase):
         self.assertIn("CHECK mismatches: 2 (DEMO-CHECK 1, OTHER-CHECK 1)", report)
         self.assertIn("audio error rates exceeded tolerance for Underrun pads", report)
 
-    def test_audio_small_rate_differences_stay_within_tolerance(self):
-        off = {"Audio observed (s)": 120, "Underrun pads": 10, "Late holes": 10, "Give-ups": 0}
-        on = {"Audio observed (s)": 240, "Underrun pads": 22, "Late holes": 22, "Give-ups": 3}
-        self.assertEqual(bench.audio_regressions(off, on), [])
-        on["Underrun pads"] = 29
-        self.assertEqual(bench.audio_regressions(off, on), ["Underrun pads"])
+    def test_audio_uses_exposure_and_tolerates_bursts_and_small_increases(self):
+        def window(pads, minutes=1):
+            phase = bench.Phase(audio_ms=minutes * 60_000)
+            phase.audio_errors["Underrun pads"] = pads
+            return phase
+
+        # Three paired windows with equal normalized error rates.
+        stats = bench.paired_audio([(window(5), window(10, 2))] * 3)
+        self.assertFalse(stats["Underrun pads"][1])
+        # A short-lived spike has a high mean, but does not clear the lower bound.
+        stats = bench.paired_audio([(window(0), window(15)), (window(0), window(0))])
+        self.assertFalse(stats["Underrun pads"][1])
+        # A steady, small rate increase stays below the practical threshold.
+        stats = bench.paired_audio([(window(0), window(1))] * 3)
+        self.assertFalse(stats["Underrun pads"][1])
 
     def test_invalid_for_incomplete_samples(self):
         capture = bench.read_capture([row for row in self.lines if "[ABFRAME] phase 1:" not in row])
