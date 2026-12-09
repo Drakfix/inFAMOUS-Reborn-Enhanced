@@ -1,7 +1,9 @@
 import importlib.util
+import re
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -37,7 +39,7 @@ class BenchTest(unittest.TestCase):
         self.assertTrue(passed)
         self.assertIn("DEMO-CHECK 0", report)
         self.assertIn("Audio health: within tolerance", report)
-        self.assertIn("Dense-route target: met", report)
+        self.assertIn("Route consistency warning: pooled", report)
         self.assertIn("**Verdict: PASS**", report)
 
     def test_paired_confidence_interval(self):
@@ -57,33 +59,52 @@ class BenchTest(unittest.TestCase):
             "paired FPS 95% CI lower bound is not above 0", "p99 rose by more than 0.5 ms",
         ]))
 
-    def test_fails_on_check_and_material_audio_regression(self):
-        lines = [
-            row.replace("pads 1,", "pads 4,") if "phase 1 window_ms" in row else
-            row.replace("pads 0,", "pads 4,") if "phase 3 window_ms" in row else row
-            for row in self.lines
-        ]
-        capture = bench.read_capture([*lines, "[DEMO-CHECK] mismatch at 4", "[OTHER-CHECK] mismatch"])
+    def test_fails_on_check_mismatch(self):
+        capture = bench.read_capture([*self.lines, "[DEMO-CHECK] mismatch at 4", "[OTHER-CHECK] mismatch"])
         report, passed = bench.render(capture)
         self.assertFalse(passed)
         self.assertIn("CHECK mismatches: 2 (DEMO-CHECK 1, OTHER-CHECK 1)", report)
-        self.assertIn("audio error rates exceeded tolerance for Underrun pads", report)
 
-    def test_audio_uses_exposure_and_tolerates_bursts_and_small_increases(self):
+    def test_eight_extra_underrun_pads_across_on_windows_fail(self):
+        lines = [
+            row.replace("pads 1,", "pads 7,") if "phase 1 window_ms" in row else
+            row.replace("pads 0,", "pads 1,") if "phase 3 window_ms" in row else row
+            for row in self.lines
+        ]
+        capture = bench.read_capture(lines)
+        interval, extra, regressed = bench.paired_audio(capture.audio_pairs)["Underrun pads"]
+        self.assertLess(interval[1], 0)
+        self.assertEqual(extra, 8)
+        self.assertTrue(regressed)
+        report, passed = bench.render(capture)
+        self.assertFalse(passed)
+        self.assertIn("**Verdict: FAIL** (audio error rates exceeded tolerance for Underrun pads)", report)
+
+    def test_audio_rate_adjustment_and_pad_threshold(self):
         def window(pads, minutes=1):
             phase = bench.Phase(audio_ms=minutes * 60_000)
             phase.audio_errors["Underrun pads"] = pads
             return phase
 
-        # Three paired windows with equal normalized error rates.
         stats = bench.paired_audio([(window(5), window(10, 2))] * 3)
-        self.assertFalse(stats["Underrun pads"][1])
-        # A short-lived spike has a high mean, but does not clear the lower bound.
-        stats = bench.paired_audio([(window(0), window(15)), (window(0), window(0))])
-        self.assertFalse(stats["Underrun pads"][1])
-        # A steady, small rate increase stays below the practical threshold.
-        stats = bench.paired_audio([(window(0), window(1))] * 3)
-        self.assertFalse(stats["Underrun pads"][1])
+        self.assertEqual(stats["Underrun pads"][1:], (0, False))
+        stats = bench.paired_audio([(window(5), window(11, 2))] * 3)
+        self.assertEqual(stats["Underrun pads"][1:], (3, True))
+        stats = bench.paired_audio([(window(5), window(11, 2))] * 2)
+        self.assertEqual(stats["Underrun pads"][1:], (2, False))
+
+    def test_late_holes_and_giveups_still_use_rate_confidence_interval(self):
+        def window(count):
+            phase = bench.Phase(audio_ms=60_000)
+            for name in ("Late holes", "Give-ups"):
+                phase.audio_errors[name] = count
+            return phase
+
+        burst = bench.paired_audio([(window(0), window(15)), (window(0), window(0))])
+        steady = bench.paired_audio([(window(0), window(6))] * 2)
+        for name in ("Late holes", "Give-ups"):
+            self.assertFalse(burst[name][2])
+            self.assertTrue(steady[name][2])
 
     def test_invalid_for_incomplete_samples(self):
         capture = bench.read_capture([row for row in self.lines if "[ABFRAME] phase 1:" not in row])
@@ -124,6 +145,31 @@ class BenchTest(unittest.TestCase):
         pooled = result.stdout.split("### Pooled")[1]
         self.assertIn("| World frames | 520 | 520 | +0 |", pooled)
         self.assertIn("Adjacent 0/1 window pairs: 4.", pooled)
+
+    def test_only_pooled_p99_can_fail_the_comparison(self):
+        lines = []
+        for row in self.lines:
+            if re.fullmatch(r"\[ABFRAME\] phase [13]: 38\.000000 38\.000000", row):
+                row = row.replace("38.000000", "50.000000")
+            if row.startswith(("[ABFPS] phase 1 ", "[ABFPS] phase 3 ")):
+                row = row.replace("26.32 fps, mean 38.00 ms", "26.19 fps, mean 38.18 ms")
+            lines.append(row)
+        run = bench.read_capture(lines)
+        off, on = map(bench.metrics, run.phases)
+        self.assertEqual(on["Frame p99 (ms)"] - off["Frame p99 (ms)"], 10)
+        informational, _ = bench.render(run, informational=True)
+        self.assertNotIn("p99 rose by", informational)
+
+        with TemporaryDirectory() as tmp:
+            unusual = Path(tmp) / "p99-spike.txt"
+            unusual.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            command = [sys.executable, "-I", str(ANALYZER)]
+            result = subprocess.run([*command, str(unusual), str(FIXTURE)], capture_output=True, text=True, check=True)
+            self.assertIn("**Informational verdict:", result.stdout.split("### Pooled")[0])
+            self.assertIn("**Verdict: PASS**", result.stdout.split("### Pooled")[1])
+            result = subprocess.run([*command, str(unusual)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("p99 rose by more than 0.5 ms", result.stdout)
 
 
 if __name__ == "__main__":
