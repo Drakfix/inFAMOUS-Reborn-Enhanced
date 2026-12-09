@@ -38,6 +38,10 @@ def capture(game, disc, folder, run):
         result = subprocess.run([game, disc], stdout=out, stderr=err, check=False)
     elapsed = monotonic() - started
     wait_for_log(stderr)
+    with stderr.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if line.startswith("[BENCH] INVALID WARNING:"):
+                print(line.rstrip(), file=sys.stderr)
     if result.returncode:
         raise RuntimeError(f"Run {run} exited with code {result.returncode}. See {stderr.name}")
     notes = f"Run {run} lasted {elapsed:.0f} s from launch to exit."
@@ -60,7 +64,7 @@ def main():
     print(f"Benchmark captures will be saved in {folder}", flush=True)
     try:
         first, first_note = capture(args.game.resolve(), args.disc.resolve(), folder, 1)
-        input("Press Enter for run 2. Wait 15 seconds at the menu, then resume from the same checkpoint. ")
+        input("Press Enter for run 2. Wait 6 seconds at the menu, then resume from the same checkpoint. ")
         second, second_note = capture(args.game.resolve(), args.disc.resolve(), folder, 2)
 
         report = folder / "report.md"

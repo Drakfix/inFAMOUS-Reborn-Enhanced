@@ -659,7 +659,7 @@ static DWORD WINAPI pgo_dump_thread(LPVOID)
 #endif
 /* v194: settings.ini (written by the in-game Settings menu, F10) -> environment, before anything reads it.
  * Overrides the launcher's values. Only the menu's keys are accepted. */
-static void load_settings_ini(void)
+static void load_settings_ini(bool benchmark)
 {
     FILE* f = fopen("settings.ini", "r");
     if (!f) return;
@@ -670,6 +670,8 @@ static void load_settings_ini(void)
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;
         *eq = 0; char* v = eq + 1; v[strcspn(v, "\r\n")] = 0;
+        /* The benchmark launcher sets pacing explicitly. Keep the player's normal settings on disk. */
+        if (benchmark && (!strcmp(line, "PRESENT_VSYNC") || !strcmp(line, "UI_FPS_CAP"))) continue;
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
             if (!strcmp(line, keys[i])) { _putenv_s(line, v); n++; break; }
     }
@@ -993,7 +995,24 @@ int main(int argc, char** argv)
     /* Must precede the first access to stdout (including the no-argument boot
      * messages below); changing buffering after I/O is undefined by stdio. */
     configure_stdout_buffering();
-    load_settings_ini();
+    const char* bench_env = getenv("PS3_BENCH_TELEM");
+    const bool benchmark = bench_env && !strcmp(bench_env, "1");
+    load_settings_ini(benchmark);
+    if (benchmark) {
+        const char* sync = getenv("PRESENT_VSYNC");
+        const char* ui_cap = getenv("UI_FPS_CAP");
+        const char* legacy_cap = getenv("INFAMOUS_FPS_CAP");
+        const char* window = getenv("PS3_AB_SEC");
+        const bool vsync = sync && *sync == '1';
+        const int fps_cap = ui_cap ? atoi(ui_cap) : 0;
+        const double legacy = legacy_cap ? atof(legacy_cap) : 0.0;
+        const bool legacy_active = legacy >= 5.0 && legacy <= 240.0;
+        const int window_sec = window ? atoi(window) : 12;
+        fprintf(stderr, "[BENCH] startup vsync=%d fps_cap=%d legacy_cap=%d window_sec=%d\n",
+                vsync, fps_cap, legacy_active, window_sec);
+        if (vsync || fps_cap > 0 || legacy_active)
+            fprintf(stderr, "[BENCH] INVALID WARNING: VSync or FPS cap is active at startup\n");
+    }
     /* v242B LOW_CPU=1 (default OFF): opt-in preset for weak CPUs. These are QUALITY levers -- the game looks/animates
      * differently from the default -- so the preset only exists for users who choose it:
      *   ANIM_LOD=1        (v216) low-detail skeletons (job size <= ANIM_LOD_MAX) update their animation every other

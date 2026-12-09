@@ -18,25 +18,46 @@ class BenchTest(unittest.TestCase):
     def setUp(self):
         self.lines = FIXTURE.read_text(encoding="utf-8").splitlines()
 
-    def test_pools_completed_phases_and_omits_mixed_audio_windows(self):
+    def test_matches_adjacent_complete_windows_and_ignores_mixed_audio(self):
         capture = bench.read_capture(self.lines)
         off, on = map(bench.metrics, capture.phases)
-        self.assertEqual((off["World frames"], on["World frames"]), (60, 30))
-        self.assertAlmostEqual(off["Mean FPS"], 60_000 / 1250)
-        self.assertEqual(off["Frame p50 (ms)"], 20)
-        self.assertEqual(off["Frame p99 (ms)"], 70)
+        self.assertEqual(len(capture.fps_pairs), 2)
+        self.assertEqual(capture.eligible_unpaired, 1)
+        self.assertEqual((off["World frames"], on["World frames"]), (260, 260))
+        self.assertAlmostEqual(off["Mean FPS"], 260_000 / 10430)
+        self.assertEqual(off["Frame p50 (ms)"], 40)
+        self.assertEqual(off["Frame p99 (ms)"], 40)
         self.assertEqual(off["Frames > 50 ms"], 1)
-        self.assertEqual(off["RFBOUND Frame (ms)"], 21)
-        self.assertEqual(off["FIFO-walk"], 50)
-        self.assertEqual(off["Underrun pads"], 3)
+        self.assertEqual(off["RFBOUND Frame (ms)"], 40)
+        self.assertEqual(off["FIFO-walk"], 222)
+        self.assertEqual(off["Underrun pads"], 0)
         self.assertEqual(on["Underrun pads"], 1)
-        self.assertEqual(on["Audio observed (s)"], 5)
+        self.assertEqual(on["Audio observed (s)"], 2)
         report, passed = bench.render(capture)
         self.assertTrue(passed)
         self.assertIn("DEMO-CHECK 0", report)
+        self.assertIn("Audio health: within tolerance", report)
+        self.assertIn("Dense-route target: met", report)
         self.assertIn("**Verdict: PASS**", report)
 
-    def test_fails_on_check_and_audio_regression(self):
+    def test_paired_confidence_interval(self):
+        average, lower, upper, spread = bench.paired_fps([(30, 31), (32, 34), (28, 31)])
+        self.assertEqual((average, spread), (2, 1))
+        self.assertAlmostEqual(lower, -0.484138, places=5)
+        self.assertAlmostEqual(upper, 4.484138, places=5)
+        self.assertIsNone(bench.paired_fps([(30, 31)]))
+
+    def test_retains_p99_gate_and_rejects_ci_touching_zero(self):
+        capture = bench.read_capture(self.lines)
+        off, on = map(bench.metrics, capture.phases)
+        on["Frame p99 (ms)"] = off["Frame p99 (ms)"] + 0.5
+        self.assertEqual(bench.verdict(capture, off, on, (1, 0.001, 2)), ("PASS", []))
+        on["Frame p99 (ms)"] += 0.001
+        self.assertEqual(bench.verdict(capture, off, on, (1, 0, 2)), ("FAIL", [
+            "paired FPS 95% CI lower bound is not above 0", "p99 rose by more than 0.5 ms",
+        ]))
+
+    def test_fails_on_check_and_material_audio_regression(self):
         lines = [
             row.replace("pads 1,", "pads 4,") if "phase 1 window_ms" in row else row
             for row in self.lines
@@ -45,33 +66,54 @@ class BenchTest(unittest.TestCase):
         report, passed = bench.render(capture)
         self.assertFalse(passed)
         self.assertIn("CHECK mismatches: 2 (DEMO-CHECK 1, OTHER-CHECK 1)", report)
-        self.assertIn("Audio regressed", report)
+        self.assertIn("audio error rates exceeded tolerance for Underrun pads", report)
 
-    def test_fails_for_incomplete_samples(self):
+    def test_audio_small_rate_differences_stay_within_tolerance(self):
+        off = {"Audio observed (s)": 120, "Underrun pads": 10, "Late holes": 10, "Give-ups": 0}
+        on = {"Audio observed (s)": 240, "Underrun pads": 22, "Late holes": 22, "Give-ups": 3}
+        self.assertEqual(bench.audio_regressions(off, on), [])
+        on["Underrun pads"] = 29
+        self.assertEqual(bench.audio_regressions(off, on), ["Underrun pads"])
+
+    def test_invalid_for_incomplete_samples(self):
         capture = bench.read_capture([row for row in self.lines if "[ABFRAME] phase 1:" not in row])
         report, passed = bench.render(capture)
         self.assertFalse(passed)
-        self.assertIn("Phase 1 has 0 frame samples for 30 frames", report)
+        self.assertIn("Phase 1 has 0 frame samples for 130 frames", report)
+        self.assertIn("**Verdict: INVALID**", report)
 
-    def test_fps_and_p99_gates(self):
-        capture = bench.read_capture(self.lines)
-        off, on = map(bench.metrics, capture.phases)
-        on["Mean FPS"] = off["Mean FPS"] * 1.01
-        on["Frame p99 (ms)"] = off["Frame p99 (ms)"] + 0.5
-        self.assertEqual(bench.verdict(capture, off, on), [])
-        on["Mean FPS"] -= 0.001
-        on["Frame p99 (ms)"] += 0.001
-        self.assertEqual(bench.verdict(capture, off, on), [
-            "FPS gain below 1%", "p99 rose by more than 0.5 ms",
-        ])
+    def test_invalid_when_pacing_is_active(self):
+        for warning in (
+            "[FPSCAP] v194 settings: 60 fps cap",
+            "[FPSCAP] v148 frame cap 40.0 fps (INFAMOUS_FPS_CAP; paced)",
+            "[FPSCAP] v148 10s: 52.00 fps (cap 60.0), 1 of 52 frames waited",
+            "[FPSCAP] v150 F7 -> cap ON",
+            "[D3D12] present sync interval 1 (PRESENT_VSYNC)",
+            "[BENCH] INVALID WARNING: PRESENT_VSYNC=1 enabled in Settings",
+        ):
+            with self.subTest(warning=warning):
+                report, passed = bench.render(bench.read_capture([*self.lines, warning]))
+                self.assertFalse(passed)
+                self.assertIn("**Verdict: INVALID**", report)
+        for startup in (
+            "[BENCH] startup vsync=0 fps_cap=0 legacy_cap=0 window_sec=15",
+            "[BENCH] startup vsync=1 fps_cap=0 legacy_cap=0 window_sec=6",
+            "[BENCH] startup vsync=0 fps_cap=30 legacy_cap=0 window_sec=6",
+            "[BENCH] startup vsync=0 fps_cap=0 legacy_cap=1 window_sec=6",
+            "",
+        ):
+            with self.subTest(startup=startup):
+                report, _ = bench.render(bench.read_capture([startup, *self.lines[1:]]))
+                self.assertIn("**Verdict: INVALID**", report)
 
-    def test_isolated_cli_accepts_multiple_captures(self):
+    def test_isolated_cli_pools_pairs_without_crossing_capture_boundaries(self):
         result = subprocess.run(
             [sys.executable, "-I", str(ANALYZER), str(FIXTURE), str(FIXTURE)],
             capture_output=True, text=True, check=True,
         )
-        self.assertIn("### Pooled", result.stdout)
-        self.assertIn("| World frames | 120 | 60 | -60 |", result.stdout)
+        pooled = result.stdout.split("### Pooled")[1]
+        self.assertIn("| World frames | 520 | 520 | +0 |", pooled)
+        self.assertIn("Adjacent 0/1 window pairs: 4.", pooled)
 
 
 if __name__ == "__main__":

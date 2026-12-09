@@ -6,9 +6,28 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+from statistics import mean, stdev
 
-TARGET_RATE = 187.5
+WINDOW_SECONDS = 6
+MIN_WORLD_MS = 0.8 * WINDOW_SECONDS * 1000
+# Two-sided 95% Student t critical values (NIST/SEMATECH). Use the closest
+# tabulated lower df for a conservative interval between entries.
+T_CRITICAL_95 = (
+    12.706205, 4.302653, 3.182447, 2.776446, 2.570582, 2.446912, 2.364624, 2.306004,
+    2.262157, 2.228139, 2.200985, 2.178813, 2.160369, 2.144787, 2.131450, 2.119906,
+    2.109816, 2.100923, 2.093025, 2.085963, 2.079614, 2.073873, 2.068658, 2.063899,
+    2.059539, 2.055529, 2.051831, 2.048407, 2.045230, 2.042273,
+)
 NUMBER = r"\d+(?:\.\d+)?"
+STARTUP = re.compile(
+    r"^\[BENCH\] startup vsync=(\d+) fps_cap=(-?\d+) legacy_cap=(\d+) window_sec=(\d+)$"
+)
+VSYNC = re.compile(r"^\[D3D12\] present sync interval [1-9]\d*\b", re.IGNORECASE)
+FPS_CAP = re.compile(
+    r"^\[FPSCAP\].*(?:cap ON\b|\b[1-9]\d* fps cap\s*$|frame cap [1-9]\d*|\(cap [1-9]\d*)",
+    re.IGNORECASE,
+)
+INVALID_MARKER = "[BENCH] INVALID WARNING:"
 ABFPS = re.compile(
     rf"\[ABFPS\] phase (\d+) x 0x[\da-fA-F]+: (\d+) world frames, "
     rf"{NUMBER} fps, mean ({NUMBER}) ms"
@@ -28,7 +47,9 @@ AUDIO = re.compile(
 CHECK = re.compile(r"\[([\w-]+-CHECK)\](?:[ \t]+(mismatch)\b)?", re.IGNORECASE)
 RF_TIMES = ("Frame", "Fence", "Fence while FIFO walks", "Render thread exec", "Task-wait (all)")
 RF_CLASSES = ("Main-bound", "RSX-direct", "FIFO-walk", "Render saturated")
-AUDIO_ERRORS = ("Underrun pads", "Late holes", "Give-ups")
+# Extra errors per minute needed to call a regression, with a three-event floor.
+AUDIO_THRESHOLDS = {"Underrun pads": 2, "Late holes": 5, "Give-ups": 2}
+AUDIO_ERRORS = tuple(AUDIO_THRESHOLDS)
 
 
 @dataclass
@@ -60,6 +81,8 @@ class Capture:
     phases: tuple = field(default_factory=lambda: (Phase(), Phase()))
     checks: Counter = field(default_factory=Counter)
     issues: list = field(default_factory=list)
+    fps_pairs: list = field(default_factory=list)
+    eligible_unpaired: int = 0
 
 
 def read_capture(lines):
@@ -68,7 +91,26 @@ def read_capture(lines):
     summaries = {}
     rf = defaultdict(Phase)
     audio = defaultdict(Phase)
+    startup_seen = False
+    active_pacing = set()
     for line in lines:
+        if match := STARTUP.match(line.strip()):
+            if startup_seen:
+                capture.issues.append("Duplicate benchmark startup record")
+            startup_seen = True
+            vsync, ui_cap, legacy_cap, window = map(int, match.groups())
+            if window != WINDOW_SECONDS:
+                capture.issues.append(f"Expected {WINDOW_SECONDS}s A/B windows, got {window}s")
+            if vsync:
+                active_pacing.add("VSync active at startup")
+            if ui_cap > 0 or legacy_cap:
+                active_pacing.add("FPS cap active at startup")
+        if line.startswith(INVALID_MARKER):
+            active_pacing.add(line.removeprefix(INVALID_MARKER).strip())
+        if VSYNC.search(line):
+            active_pacing.add("VSync active in renderer")
+        if FPS_CAP.search(line):
+            active_pacing.add("FPS cap active in game")
         if match := ABFRAME.search(line):
             phase, values = match.groups()
             samples[int(phase)].extend(map(float, values.split()))
@@ -97,24 +139,45 @@ def read_capture(lines):
         for tag, mismatch in CHECK.findall(line):
             capture.checks[tag.upper()] += bool(mismatch)
 
-    # Only phases with an ABFPS summary finished with enough world frames.
+    if not startup_seen:
+        capture.issues.append("Missing benchmark startup record for the uncapped six-second protocol")
+    capture.issues.extend(sorted(active_pacing))
+
+    # Match 0/1, 2/3, and so on independently in each log. Short gameplay
+    # windows near load screens, menus, or exit cannot supply either side.
+    eligible = {}
     for phase, (frames, mean_ms, slow) in summaries.items():
         values = samples[phase]
-        if len(values) != frames or not sum(values):
+        wall_ms = sum(values)
+        if len(values) != frames or not wall_ms:
             capture.issues.append(f"Phase {phase} has {len(values)} frame samples for {frames} frames")
             continue
-        if abs(sum(values) / frames - mean_ms) > 0.005001 or slow > frames:
+        if abs(wall_ms / frames - mean_ms) > 0.005001 or slow > frames:
             capture.issues.append(f"Phase {phase} has inconsistent ABFPS totals")
             continue
-        stats = capture.phases[phase & 1]
-        stats.frames += frames
-        stats.samples.extend(values)
-        stats.slow += slow
-        stats.merge(rf[phase])
-        stats.merge(audio[phase])
+        if wall_ms >= MIN_WORLD_MS:
+            eligible[phase] = (wall_ms, frames, slow)
+
+    for even in sorted(eligible):
+        odd = even + 1
+        if even % 2 or odd not in eligible:
+            continue
+        fps = []
+        for phase, stats in zip((even, odd), capture.phases):
+            wall_ms, frames, slow = eligible[phase]
+            stats.frames += frames
+            stats.samples.extend(samples[phase])
+            stats.slow += slow
+            stats.merge(rf[phase])
+            stats.merge(audio[phase])
+            fps.append(frames * 1000 / wall_ms)
+        capture.fps_pairs.append(tuple(fps))
+    capture.eligible_unpaired = len(eligible) - 2 * len(capture.fps_pairs)
     for parity, stats in enumerate(capture.phases):
         if not (stats.frames and stats.rf_frames and stats.audio_ms):
-            capture.issues.append(f"Parity {parity} is missing ABFPS samples, RFBOUND, or phase-tagged audio")
+            capture.issues.append(f"Parity {parity} is missing paired ABFPS samples, RFBOUND, or phase-tagged audio")
+    if len(capture.fps_pairs) < 2:
+        capture.issues.append("At least two adjacent window pairs are required for a confidence interval")
     return capture
 
 
@@ -137,32 +200,55 @@ def metrics(phase):
             phase.audio_rate_ms / phase.audio_ms if phase.audio_ms else None
         ),
         **{name: phase.audio_errors[name] if phase.audio_ms else None for name in AUDIO_ERRORS},
+        **{
+            f"{name}/min": phase.audio_errors[name] * 60_000 / phase.audio_ms if phase.audio_ms else None
+            for name in AUDIO_ERRORS
+        },
     }
 
 
-def audio_regressed(off, on):
-    rate = "Audio blocks/s (target 187.5)"
-    rate_worse = abs(on[rate] - TARGET_RATE) > abs(off[rate] - TARGET_RATE) + 1e-9
-    errors_worse = any(
-        on[name] / on["Audio observed (s)"] > off[name] / off["Audio observed (s)"]
-        for name in AUDIO_ERRORS
-    )
-    return rate_worse or errors_worse
+def paired_fps(pairs):
+    differences = [on - off for off, on in pairs]
+    if len(differences) < 2:
+        return None
+    df = len(differences) - 1
+    critical = T_CRITICAL_95[min(df, len(T_CRITICAL_95)) - 1]
+    if df >= 120:
+        critical = 1.979931
+    elif df >= 60:
+        critical = 2.000298
+    elif df >= 40:
+        critical = 2.021076
+    average = mean(differences)
+    spread = stdev(differences)
+    margin = critical * spread / math.sqrt(len(differences))
+    return average, average - margin, average + margin, spread
 
 
-def verdict(capture, off, on):
+def audio_regressions(off, on):
+    off_minutes = off["Audio observed (s)"] / 60
+    on_minutes = on["Audio observed (s)"] / 60
+    worse = []
+    for name, threshold in AUDIO_THRESHOLDS.items():
+        extra_events = on[name] - off[name] / off_minutes * on_minutes
+        if extra_events >= 3 and extra_events / on_minutes > threshold:
+            worse.append(name)
+    return worse
+
+
+def verdict(capture, off, on, interval):
     if capture.issues:
-        return ["Incomplete or inconsistent telemetry"]
+        return "INVALID", []
     reasons = []
-    if on["Mean FPS"] + 1e-9 < off["Mean FPS"] * 1.01:
-        reasons.append("FPS gain below 1%")
+    if interval[1] <= 0:
+        reasons.append("paired FPS 95% CI lower bound is not above 0")
     if on["Frame p99 (ms)"] - off["Frame p99 (ms)"] > 0.5 + 1e-9:
         reasons.append("p99 rose by more than 0.5 ms")
-    if audio_regressed(off, on):
-        reasons.append("Audio regressed")
+    if worse := audio_regressions(off, on):
+        reasons.append("audio error rates exceeded tolerance for " + ", ".join(worse))
     if sum(capture.checks.values()):
         reasons.append("CHECK mismatches")
-    return reasons
+    return ("FAIL" if reasons else "PASS"), reasons
 
 
 def format_value(value, signed=False):
@@ -181,18 +267,37 @@ def render(capture):
         table.append(
             f"| {name} | {format_value(left)} | {format_value(right)} | {format_value(delta, True)} |"
         )
-    if off["Mean FPS"] and on["Mean FPS"]:
-        table.append(f"\nFPS change {100 * (on['Mean FPS'] / off['Mean FPS'] - 1):+.2f}%.")
+    interval = paired_fps(capture.fps_pairs)
+    table.append(
+        f"\nAdjacent 0/1 window pairs: {len(capture.fps_pairs)}. "
+        f"Eligible windows without a partner: {capture.eligible_unpaired}."
+    )
+    if interval:
+        difference, lower, upper, spread = interval
+        percent = 100 * difference / mean(off_fps for off_fps, _ in capture.fps_pairs)
+        table.append(
+            f"Paired mean FPS difference: {difference:+.3f} FPS ({percent:+.2f}%). "
+            f"95% CI [{lower:+.3f}, {upper:+.3f}] FPS. Pair-difference SD: {spread:.3f} FPS."
+        )
+    if off["RFBOUND frames"] and on["RFBOUND frames"]:
+        fifo_share = (off["FIFO-walk"] + on["FIFO-walk"]) / (off["RFBOUND frames"] + on["RFBOUND frames"])
+        exec_ms = sum(x["RFBOUND Render thread exec (ms)"] * x["RFBOUND frames"] for x in (off, on))
+        exec_ms /= off["RFBOUND frames"] + on["RFBOUND frames"]
+        qualifies = fifo_share > 0.5 and exec_ms > 18
+        table.append(
+            f"Dense-route target: {'met' if qualifies else 'missed'} "
+            f"(FIFO-walk {fifo_share:.1%}, render exec {exec_ms:.2f} ms)."
+        )
     checks = ", ".join(f"{tag} {count}" for tag, count in sorted(capture.checks.items()))
     table.append(f"\nCHECK mismatches: {sum(capture.checks.values())}" + (f" ({checks})" if checks else ""))
-    reasons = verdict(capture, off, on)
+    status, reasons = verdict(capture, off, on, interval)
     audio = "insufficient telemetry"
     if off["Audio observed (s)"] and on["Audio observed (s)"]:
-        audio = "regressed" if audio_regressed(off, on) else "no regression"
+        audio = "regressed" if audio_regressions(off, on) else "within tolerance"
     table.append(f"Audio health: {audio}.")
     table.extend(f"- {issue}" for issue in capture.issues)
-    table.append(f"\n**Verdict: {'FAIL' if reasons else 'PASS'}**" + (f" ({', '.join(reasons)})" if reasons else ""))
-    return "\n".join(table), not reasons
+    table.append(f"\n**Verdict: {status}**" + (f" ({', '.join(reasons)})" if reasons else ""))
+    return "\n".join(table), status == "PASS"
 
 
 def main():
@@ -200,24 +305,23 @@ def main():
     parser.add_argument("logs", metavar="bench.err.log", type=Path, nargs="+")
     args = parser.parse_args()
     pooled = Capture()
-    passed = True
     for path in args.logs:
         try:
             with path.open(encoding="utf-8-sig", errors="replace") as log:
                 capture = read_capture(log)
         except OSError as error:
             parser.error(str(error))
-        report, run_passed = render(capture)
+        report, passed = render(capture)
         print(f"### {path.name}\n\n{report}\n")
-        passed &= run_passed
         for total, phase in zip(pooled.phases, capture.phases):
             total.merge(phase)
         pooled.checks.update(capture.checks)
+        pooled.fps_pairs.extend(capture.fps_pairs)
+        pooled.eligible_unpaired += capture.eligible_unpaired
         pooled.issues.extend(f"{path.name}: {issue}" for issue in capture.issues)
     if len(args.logs) > 1:
-        report, pooled_passed = render(pooled)
+        report, passed = render(pooled)
         print(f"### Pooled\n\n{report}")
-        passed &= pooled_passed
     return 0 if passed else 1
 
 

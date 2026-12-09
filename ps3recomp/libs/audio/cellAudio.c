@@ -1262,6 +1262,8 @@ static void audio_mix_loop_paced(void)
     const char* bench_env = getenv("PS3_BENCH_TELEM");
     const int bench = bench_env && strcmp(bench_env, "1") == 0;
     int stat_phase = bench ? g_ab_phase : -1;
+    /* Keep enough phase-contained audio windows when benchmarking at six-second intervals. */
+    const uint64_t stat_window_ns = bench ? 1000000000ull : 5000000000ull;
     printf("[cellAudio] Mixing thread started (clock-paced, fifo prime=%d)\n", prime);
     /* v139 eager consumption (ABX 0x20; AUDIO_AHEAD_BLOCKS, default 14 = 75 ms of total queued audio): play137/138 [audio-ring] maps
      * show the game's mixer writing in BURSTS -- 0..8 blocks ahead of the read index, i.e. it fills the whole
@@ -1351,7 +1353,7 @@ static void audio_mix_loop_paced(void)
         next += blk_ns;
 
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-          if (on && now - stat_t0 >= 5000000000ull) {
+          if (on && now - stat_t0 >= stat_window_ns) {
               const int phase = bench ? g_ab_phase : -1;
               char phase_label[64] = "";
               if (bench)

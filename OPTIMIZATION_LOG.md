@@ -121,3 +121,7 @@ Both safe-zone route captures used legacy mask `0x0` and ABX bits `0x83F` throug
 - **CHECK** reported zero mismatches. **Audio** reported zero underrun pads. Pooled phase 0 / 1 audio rates were 186.99 / 187.06 blocks/s, late holes were 126 / 93, and give-ups were 5 / 3. Run 1 had 1 / 3 give-ups. Run 2 had 4 / 0.
 - The feature-test verdict was **FAIL** for both runs and the pooled comparison. This records baseline parity variance with identical feature settings.
 - FIFO-walk accounted for 13,868 of 24,413 RFBOUND frames (56.8%). Mean fence wait was 1.59 / 1.51 ms. The earlier heavy-street profile measured 278 of 300 frames (92.7%) and 4.74 ms fence wait. Recheck the bottleneck on the benchmark route before using that earlier profile to select an optimization.
+
+### Dense-route protocol follow-up
+
+The earlier 5.02% noise estimate came from 15-second windows on the original route and applies to that protocol. The dense-route follow-up uses six-second adjacent pairs, VSync and the FPS cap off, and error-rate tolerances for audio. Two fresh same-settings captures are pending for the new noise estimate.

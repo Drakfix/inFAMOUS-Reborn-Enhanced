@@ -21,7 +21,7 @@ Read all of section 1 before writing any code. Most of this plan is about *provi
 7. **Estimates in days, not minutes.** If a task will take more than about 2 days, split it into smaller steps that each produce something that can be checked.
 8. **Stop and report** (don't push on) if:
    - a CHECK mode shows mismatches you can't explain within one investigation pass;
-   - an A/B shows < +1% FPS, or a worse p99, for a change that was supposed to help;
+   - an A/B fails the paired FPS, p99, audio, or CHECK gates in section 3.2 for a change that was supposed to help;
    - a phase's diagnostic result contradicts this plan's assumptions (section 2). This plan expects that to happen; report it and propose an adjustment instead of forcing the next step.
 9. **Keep upstream mergeable.** Put new code in new files where practical (e.g. `ps3recomp/libs/video/rsx_drawprep_mt.c`) instead of growing `rsx_d3d12_backend.c` (already 16.7k lines).
 10. **Don't touch:** audio pacing settings that are currently verified clean (`AUDIO_*`, `SPURS_INST1_NAP=0`, `PS3_USLEEP_CAP`, `v241a_lean` `lim=17`), unless the task is about audio. Every run's analyzer output must include the audio health line (section 3.2). An audio regression fails the change.
@@ -60,21 +60,22 @@ From `infamous-recomp/profile.err.log` (heavy street, `LOD_CLASS_SCALE=1.5`, abo
 Nothing after this phase counts without it.
 
 ### 3.1 Benchmark run script (`Bench inFamous.cmd`)
-- Copy `Play inFamous.cmd`. Set `PS3_AB=1`, `PS3_AB_SEC=15`, `RFBOUND=1`, `PS3_TELEM=1`, `PERF=1`. Log to `bench.err.log`.
+- Copy `Play inFamous.cmd`. Set `PS3_AB=1`, `PS3_AB_SEC=6`, `RFBOUND=1`, `PS3_TELEM=1`, `PERF=1`. Collect both stderr logs in the launcher ZIP.
+- Use VSync off and FPS cap off. A startup or live pacing warning invalidates the capture.
 - **Don't** enable `PS3_PROF_MAIN`. It suspends threads and causes audio mutes and frame spikes.
 - Write `BENCH_ROUTE.md` for the user:
-  - one fixed save, one fixed route (about 3 minutes of open-street traversal, plus one explosion-heavy fight);
+  - one fixed safe-zone checkpoint and a route through the dense open streets where traversal drops to 32–40 FPS (about 3 minutes plus 20–30 seconds of explosions);
   - the in-game settings to confirm (from `infamous-recomp/settings.ini`).
   - The user runs the route **twice** per test.
-- A/B is in-run: the same session alternates phases every 15 s, so route variance cancels out between phases. This is why every feature needs `_PHASE`.
+- A/B is in-run: the same session alternates phases every 6 s and the analyzer pairs adjacent windows to reduce route variance. This is why every feature needs `_PHASE`.
 
 ### 3.2 Log analyzer (`tools/bench_analyze.py`, run with `python -I`)
 Input: one or more `bench.err.log`. Output: a markdown table ready to paste into a commit message.
 - Per phase parity (0/1): world frames, mean FPS, p50/p99 frame ms, frames over 50 ms (from `[ABFPS]`, `rsx_d3d12_backend.c` ~9289).
 - Means of `[RFBOUND]` fields per phase: frame, fence, walk, rf exec, tw(all), and the class counts (main-bound / fifo-walk / rf-saturated).
-- Audio health per phase: `[audio-rate]` blocks/s (target 187.5), underrun pads, late holes, give-ups.
+- Audio health per phase: `[audio-rate]` blocks/s (target 187.5) and underrun pads, late holes, and give-ups per minute.
 - Mismatch counts of every `[*-CHECK]` tag.
-- Delta column (phase 1 − phase 0) and a verdict: **PASS** if FPS ≥ +1%, p99 not worse by more than 0.5 ms, audio not worse, 0 CHECK mismatches; otherwise **FAIL**.
+- Delta column (phase 1 − phase 0) and mean paired FPS difference with a two-sided 95% confidence interval. **PASS** requires a positive lower bound, a p99 increase of at most 0.5 ms, audio within tolerance, and zero CHECK mismatches. See `BENCH_ROUTE.md` for window eligibility and audio thresholds. Active VSync or FPS limiting makes a run **INVALID**.
 - Note: the referenced `tools/abx_analyze.py` doesn't exist in this repo. Write a new analyzer.
 - Add a unit test with a small fixture log.
 

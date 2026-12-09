@@ -608,6 +608,11 @@ static void menu_apply(int i, HWND hwnd)
 {
     const MItem* m = &s_mi[i]; const char* v = m->val[m->cur];
     _putenv_s(m->key, v);
+    if (atoi(v) > 0 && (!strcmp(m->key, "PRESENT_VSYNC") || !strcmp(m->key, "UI_FPS_CAP"))) {
+        const char* bench = getenv("PS3_BENCH_TELEM");
+        if (bench && !strcmp(bench, "1"))
+            fprintf(stderr, "[BENCH] INVALID WARNING: %s=%s enabled in Settings\n", m->key, v);
+    }
     if (!strcmp(m->key, "FULLSCREEN")) { if (hwnd && (atoi(v) != 0) != (g_win_fullscreen != 0)) PostMessageA(hwnd, WM_KEYDOWN, VK_F11, 0); }
     else if (!strcmp(m->key, "PRESENT_VSYNC")) g_set_vsync = atoi(v);
     else if (!strcmp(m->key, "UI_FPS_CAP")) g_ui_fps_cap = atoi(v);
