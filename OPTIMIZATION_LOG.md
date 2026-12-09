@@ -146,4 +146,4 @@ Both captures lasted 267 seconds, reported VSync and both frame caps off at star
 
 - The pooled comparison decides the result. Per-run verdicts are informational. Route consistency warns outside 36–44 pooled FPS or below 50% FIFO-walk. Reanalyzing the current reference gave 39.66 FPS and 57.0% FIFO-walk.
 - Three or more rate-adjusted extra underrun pads fail the point-estimate gate. Late holes and give-ups retain the paired confidence-interval rule. The eight-extra-pad fixture failed as expected and all 11 analyzer tests passed.
-- The one-run 40 FPS cap check passed the Windows launcher smoke test with fixture logs. Live startup and cap-marker confirmation is pending the user capture.
+- The one-run 40 FPS cap check passed with both fixture logs and a live 47-second capture on 2026-12-09. `[BENCH]` reported VSync off and the 40 FPS cap active at startup. `[FPSCAP]` confirmed live pacing, including a 40.00 FPS interval with 400 of 400 frames waiting. Reanalysis returned **INVALID** and reported both cap markers. The uncapped reference remains the baseline.
