@@ -141,3 +141,9 @@ Both captures lasted 267 seconds, reported VSync and both frame caps off at star
 - **CHECK** logged zero mismatches. **Audio** was within tolerance under the paired error-rate gate. There were zero underrun pads. Late holes rose from 85 to 115, with a mean paired increase of 8.90/min and a 95% interval of −27.83 to +45.63/min. Give-ups were 2 / 5.
 - Both runs and the pooled result failed the feature gain gate because the FPS intervals crossed zero. They are valid same-settings baselines.
 - The route met the FPS range and FIFO-walk majority targets. Mean render-thread execution was 16.55 ms, below the 18 ms target. Mean fence wait was 2.03 / 2.02 ms. The player reports that this is likely the heaviest available route in the current area. Use these captures as the current-area reference. Keep 18 ms as a comparison point if a heavier area becomes available.
+
+### Pooled gates and FPS-cap check
+
+- The pooled comparison decides the result. Per-run verdicts are informational. Route consistency warns outside 36–44 pooled FPS or below 50% FIFO-walk. Reanalyzing the current reference gave 39.66 FPS and 57.0% FIFO-walk.
+- Three or more rate-adjusted extra underrun pads fail the point-estimate gate. Late holes and give-ups retain the paired confidence-interval rule. The eight-extra-pad fixture failed as expected and all 11 analyzer tests passed.
+- The one-run 40 FPS cap check passed the Windows launcher smoke test with fixture logs. Live startup and cap-marker confirmation is pending the user capture.

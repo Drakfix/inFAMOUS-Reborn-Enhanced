@@ -30,20 +30,20 @@ Read all of section 1 before writing any code. Most of this plan is about *provi
 
 ## 2. What we know (verified against logs; re-verify, don't assume)
 
-From `infamous-recomp/profile.err.log` (heavy street, `LOD_CLASS_SCALE=1.5`, about 16–18k draws/frame):
+The current-area reference is the uncapped safe-zone route in `BENCH_ROUTE.md` at `LOD_CLASS_SCALE=1.5`. The two captures contributed 40 adjacent six-second pairs at roughly 39.7 FPS. See `OPTIMIZATION_LOG.md` for the full results.
 
-| Fact | Source |
-|---|---|
-| The main thread waits on the RSX fence while the FIFO thread is still walking in **278 of 300** world frames ("fifo-walk"), mean fence wait **4.74 ms**, frame **28.66 ms** | `[RFBOUND]` line ~7428; classifier defined at `rsx_d3d12_backend.c` ~9101 |
-| FIFO walk per frame **~23.6 ms** | `[RFBOUND3]` "inside the FIFO walk" |
-| Render thread exec **~21.5 ms**/frame, GPU wait ~0 | `[RFBOUND]` "rf exec" |
-| Main thread task-wait (SPU jobs) **~12.5 ms**/frame | `[RFBOUND]` "tw(all)" |
-| GPU mostly idle | `[RFBOUND]` gpuwait ≈ 0.02 ms |
+| Metric | Reference route | Basis |
+|---|---:|---|
+| Frame time | **25.2 ms** | RFBOUND world-frame average |
+| Main-thread RSX fence wait | **2.0 ms** | RFBOUND fence |
+| Main path, including SPU waits | **≈23 ms** | Estimate from 25.2 ms frame time minus 2.0 ms fence wait |
+| Main-thread task-wait | **10.1 ms** | RFBOUND tw(all), part of the main path |
+| Render-thread execution | **16.5 ms** | RFBOUND rf exec |
+| FIFO-walk class | **57%** | Share of RFBOUND world frames |
 
-**What this means:**
-- **FIFO thread** is the current limit, by about 5 ms. Removing it alone should give roughly 36 → 42 FPS; then main + SPU wait (~24 ms) is the limit.
-- **Render thread** (~21.5 ms) is right behind and caps at about 46 FPS on its own.
-- **The 12.5 ms SPU wait** is not yet explained. It could be SPU compute time *or* scheduling latency (lanes waking late, starved cores, spinning). **These need different fixes.** Phase 1 decides which.
+**Phase 2 alone has a ceiling of about +8% FPS on this route.** Even if parallel draw prep removes the entire observed fence wait, the frame estimate falls from 25.2 to about 23.2 ms, or roughly 39.7 to 43 FPS. Actual gains depend on how much wait it removes. Start diagnostics with D1 because the roughly 10 ms of task-wait is a large part of the remaining main path.
+
+The earlier heavy-street profile in `infamous-recomp/profile.err.log` remains useful context. It measured 28.66 ms frames, 4.74 ms fence wait, 21.5 ms render execution, 12.5 ms task-wait, and FIFO-walk in 278 of 300 frames. Use the current-area reference for route comparisons.
 
 **Known failed attempts (don't repeat blindly):**
 - `TEX_WW` skipped only 29 of 1,041 textures/frame. That points to an epoch/bookkeeping bug, not proof that write-watch can't work.
@@ -61,7 +61,7 @@ Nothing after this phase counts without it.
 
 ### 3.1 Benchmark run script (`Bench inFamous.cmd`)
 - Copy `Play inFamous.cmd`. Set `PS3_AB=1`, `PS3_AB_SEC=6`, `RFBOUND=1`, `PS3_TELEM=1`, `PERF=1`. Collect both stderr logs in the launcher ZIP.
-- Use VSync off and FPS cap off. A startup or live pacing warning invalidates the capture.
+- Use VSync off and FPS cap off. A startup or live pacing warning invalidates the capture. Use the launcher's `--check-fps-cap` option for the one-run negative control.
 - **Don't** enable `PS3_PROF_MAIN`. It suspends threads and causes audio mutes and frame spikes.
 - Write `BENCH_ROUTE.md` for the user:
   - one fixed safe-zone checkpoint and a route through the dense open streets where traversal drops to 32–40 FPS (about 3 minutes plus 20–30 seconds of explosions);
@@ -75,22 +75,22 @@ Input: one or more `bench.err.log`. Output: a markdown table ready to paste into
 - Means of `[RFBOUND]` fields per phase: frame, fence, walk, rf exec, tw(all), and the class counts (main-bound / fifo-walk / rf-saturated).
 - Audio health per phase: `[audio-rate]` blocks/s (target 187.5) and underrun pads, late holes, and give-ups per minute.
 - Mismatch counts of every `[*-CHECK]` tag.
-- Delta column (phase 1 − phase 0) and mean paired FPS difference with a two-sided 95% confidence interval. **PASS** requires a positive lower bound, a p99 increase of at most 0.5 ms, audio within tolerance, and zero CHECK mismatches. See `BENCH_ROUTE.md` for window eligibility and audio thresholds. Active VSync or FPS limiting makes a run **INVALID**.
+- Delta column (phase 1 − phase 0) and mean paired FPS difference with a two-sided 95% confidence interval. **PASS** is decided only on the pooled comparison and requires a positive lower bound, a pooled p99 increase of at most 0.5 ms, audio within tolerance, and zero CHECK mismatches. Per-run verdicts are informational. Three rate-adjusted extra underrun pads fail the point-estimate gate. Late holes and give-ups use the paired audio confidence intervals. See `BENCH_ROUTE.md` for window eligibility and audio thresholds. Active VSync or FPS limiting makes a run **INVALID**. Warn when the pooled workload falls outside 36–44 FPS or below 50% FIFO-walk.
 - Note: the referenced `tools/abx_analyze.py` doesn't exist in this repo. Write a new analyzer.
 - Add a unit test with a small fixture log.
 
 ### 3.3 Baseline
 Have the user run the bench twice with no features on (`PS3_AB=1` still on, so phases are identical). The phase-0 vs phase-1 spread is your **noise floor**. Record it in `OPTIMIZATION_LOG.md`. Any later "gain" smaller than the noise floor is not a gain.
 
-**Phase 0 is done when:** the user has two baseline logs, the analyzer runs on them, and the noise floor is recorded.
+**Phase 0 is done when:** the user has two baseline logs, the analyzer runs on them, the noise floor is recorded, and the user has confirmed the FPS-cap negative control is marked INVALID.
 
 ---
 
 ## 4. Phase 1 — Diagnostics only (no optimizations; ~3–5 days)
 
-Each item produces a short write-up in `docs/perf/diag-<n>.md` with numbers. The **decision table at the end of this phase** picks what Phases 2–4 actually do.
+Run **D1 first** on the current-area reference. Use its result to assess the main-path opportunity before recommending FIFO or render work. Each item produces a short write-up in `docs/perf/diag-<n>.md` with numbers. The **decision table at the end of this phase** picks what Phases 2–4 actually do.
 
-### D1. What is the 12.5 ms SPU wait made of?
+### D1. What is the 10.1 ms task-wait made of?
 - Per frame, for the waits the main thread does (`ps3_taskwait_begin/end`, `cellSpurs.c` ~3842), split the time for `w6` (and `w2`, `w9`) into:
   - **(a)** time at least one lane of that workload was actually executing SPU code;
   - **(b)** time with queued work but no lane running it (wake/pickup latency);
@@ -105,9 +105,9 @@ Each item produces a short write-up in `docs/perf/diag-<n>.md` with numbers. The
 - Also measure how many of the ~1,000 hashed textures/frame are *actually* changed (hash differs) vs unchanged.
 - **Decision:** if most are unchanged and the cause is fixable, Phase 3A is "fix write-watch". If textures share pages with constantly written data, Phase 3A is VEH page-guard (`soyjxck/ps3recomp` `runtime/memory/vm_watch.c`).
 
-### D3. Where do the 23.6 ms of FIFO walk go, by *self* time?
+### D3. Where does FIFO walk time go on the reference route?
 - The roadmap quotes `d3d12_draw_indexed_one` at 39.4% and `vp_record_cb` at 14.9%. Confirm whether those are inclusive (overlapping) or self time.
-- Produce a self-time breakdown of the FIFO thread for one heavy-street capture, split into:
+- Produce a self-time breakdown of the FIFO thread for one reference-route capture, split into:
   - method decode;
   - vertex/index resolve and hash (`vc_lookup`, `vib_build`, XXH3);
   - constant staging (`vp_record_cb`);
@@ -117,17 +117,18 @@ Each item produces a short write-up in `docs/perf/diag-<n>.md` with numbers. The
 - List which parts depend on per-draw *sequential* state (they must stay on one thread) and which are pure functions of (state snapshot + guest memory) (they can move to workers).
 
 ### D4. Draw-distance cost curve
-- The user runs the bench at `LOD_CLASS_SCALE` 1.0, 1.25 and 1.5 (one run each; `LOD_CLASS_SCALE_PHASE` isn't needed).
+- The user runs the same reference route at `LOD_CLASS_SCALE` 1.0, 1.25 and 1.5 (one run each; `LOD_CLASS_SCALE_PHASE` isn't needed).
 - Report draws/frame, FIFO walk ms, rf exec ms, tw ms and FPS for each.
 - This shows how many ms each 1,000 draws costs, and gives the user a fallback (e.g. 1.25× may already reach 50 FPS).
 
 ### Decision table (fill in at the end of Phase 1 and get the user's approval before Phase 2)
-| Question | Answer | Consequence |
+| Diagnostic question | Evidence to record | Decision |
 |---|---|---|
-| D1: SPU wait is scheduling or compute? | | Phase 4 path A or B |
-| D2: texture tracking fix or VEH? | | Phase 3A approach |
-| D3: share of FIFO self time that can be parallelized | | Phase 2 realistic gain |
-| D4: ms per 1k draws (FIFO / rf) | | Expected gains per phase |
+| **D1 first:** What accounts for the 10.1 ms task-wait? | Execution, queued latency, and idle-poll time on the reference route | If queued latency plus idle polling accounts for more than half the measured wait, choose SPURS scheduling for the main-path work. If execution dominates, choose SPU code generation. If neither dominates, collect more evidence before choosing. |
+| D2: Why did texture write-watch miss? | Real texture change rate and the cause of missed skips | Choose the Phase 3A approach based on whether the problem is bookkeeping, shared-page writes, or genuine texture churn. |
+| D3: How much FIFO self time can move to workers? | Parallelizable self time and its effect on the observed 2.0 ms fence wait | Compare the estimated gain with the baseline noise and the roughly +8% Phase 2 ceiling before recommending Phase 2. |
+| D4: How does draw distance shift the bottleneck? | Milliseconds per 1,000 draws on FIFO and render, task-wait, and FPS at each scale | Identify which optimization or draw-distance setting helps at each workload. |
+
 
 ---
 
@@ -142,7 +143,7 @@ Each item produces a short write-up in `docs/perf/diag-<n>.md` with numbers. The
 3. The FIFO thread publishes the frame to the render thread only after every worker has finished.
 4. **`DRAWPREP_MT_CHECK=1`:** run the old serial path *and* the parallel path for every draw and `memcmp` the resulting `D3D12DrawRecord` (excluding fields that are legitimately pointer/heap-slot dependent; list them in a comment). Report mismatches.
 5. Gates: `DRAWPREP_MT=1`, `DRAWPREP_MT_PHASE`.
-6. **Expected result:** about +10–15% FPS (36 → ~42). The next limit will be the render thread or main + SPU wait. Report which, from `[RFBOUND]`.
+6. **Reference-route ceiling:** about +8% from FIFO work alone (roughly 39.7 → 43 FPS). Use D3 to estimate a realistic gain and `[RFBOUND]` to identify the remaining limit.
 
 **Don't** do GPU vertex fetch (old Stage 4A) here. Vertex work is about 2.7 ms of the FIFO thread, and Phase 2 already parallelizes it.
 
@@ -207,5 +208,5 @@ Update `OPTIMIZATION_LOG.md` after each step. Use separate sections for kept, re
 
 ## 10. Realistic expectations
 - Phase 0+1: about 1–2 weeks including user runs. This produces no FPS, only decisions.
-- Phase 2: about +10–15%. Phase 3: about +5–15% more once the FIFO thread is no longer the limit. Phase 4: depends on D1.
+- Phase 2: up to about +8% on the current-area reference. Phase 3: about +5–15% more once the FIFO thread is no longer the limit. Phase 4: depends on D1.
 - 60 FPS at `LOD_CLASS_SCALE=1.5` is a stretch goal, not a promise. A solid 50+ with clean audio would be a success. D4 tells the user what lowering draw distance would buy instead.
