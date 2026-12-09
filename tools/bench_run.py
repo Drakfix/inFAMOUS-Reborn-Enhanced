@@ -31,7 +31,8 @@ def wait_for_log(log):
 def capture(game, disc, folder, run):
     stderr = folder / f"bench-{run}.err.log"
     stdout = folder / f"bench-{run}.out.log"
-    print(f"Run {run}/2: play the three-minute street loop and the fight, then quit normally.", flush=True)
+    print(f"Run {run}/2: start from the safe-zone exit, run the three-minute loop, then do the explosion segment.",
+          flush=True)
     started = monotonic()
     with stdout.open("wb") as out, stderr.open("wb") as err:
         result = subprocess.run([game, disc], stdout=out, stderr=err, check=False)
@@ -59,7 +60,7 @@ def main():
     print(f"Benchmark captures will be saved in {folder}", flush=True)
     try:
         first, first_note = capture(args.game.resolve(), args.disc.resolve(), folder, 1)
-        input("Press Enter to launch run 2, then wait 15 seconds at the menu before loading the same save. ")
+        input("Press Enter for run 2. Wait 15 seconds at the menu, then resume from the same checkpoint. ")
         second, second_note = capture(args.game.resolve(), args.disc.resolve(), folder, 2)
 
         report = folder / "report.md"
