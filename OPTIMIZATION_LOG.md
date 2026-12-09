@@ -124,4 +124,20 @@ Both safe-zone route captures used legacy mask `0x0` and ABX bits `0x83F` throug
 
 ### Dense-route protocol follow-up
 
-The earlier 5.02% noise estimate came from 15-second windows on the original route and applies to that protocol. The dense-route follow-up uses six-second adjacent pairs, VSync and the FPS cap off, and error-rate tolerances for audio. Two fresh same-settings captures are pending for the new noise estimate.
+The earlier 5.02% noise estimate came from 15-second windows on the original route and applies to that protocol. The dense-route follow-up uses six-second adjacent pairs, VSync and the FPS cap off, and error-rate tolerances for audio.
+
+### Uncapped dense-route baseline (2026-12-09)
+
+Both captures lasted 267 seconds, reported VSync and both frame caps off at startup, and held the legacy mask at `0x0` and ABX bits at `0x83F`. Each contributed 20 adjacent six-second pairs. Two otherwise eligible unpaired windows were excluded.
+
+| Capture | Paired FPS delta | 95% CI (FPS) | Pair-difference SD (FPS) | FIFO-walk | Render exec |
+|---|---:|---:|---:|---:|---:|
+| Run 1 | +0.261 (+0.65%) | −2.129 to +2.650 | 5.105 | 58.9% | 16.53 ms |
+| Run 2 | −0.269 (−0.68%) | −1.855 to +1.318 | 3.390 | 55.0% | 16.58 ms |
+| Pooled | −0.004 (−0.01%) | −1.388 to +1.380 | 4.286 | 57.0% | 16.55 ms |
+
+- **Working noise margin for a comparable 40-pair test:** about ±1.39 FPS (±3.5% at roughly 39.7 FPS), from the pooled interval. The larger observed absolute run-level delta was 0.68%. The pair-to-pair standard deviation was 4.29 FPS.
+- Pooled phase 0 / 1 had 9,478 / 9,449 world frames, 39.69 / 39.64 FPS, p50 of 24.49 / 24.53 ms, p99 of 43.05 / 42.91 ms, and 24 / 31 frames over 50 ms.
+- **CHECK** logged zero mismatches. **Audio** was within tolerance under the paired error-rate gate. There were zero underrun pads. Late holes rose from 85 to 115, with a mean paired increase of 8.90/min and a 95% interval of −27.83 to +45.63/min. Give-ups were 2 / 5.
+- Both runs and the pooled result failed the feature gain gate because the FPS intervals crossed zero. They are valid same-settings baselines.
+- The route met the FPS range and FIFO-walk majority targets. Mean render-thread execution was 16.55 ms, below the 18 ms target. Mean fence wait was 2.03 / 2.02 ms. This baseline represents the measured route and leaves the heavier render workload unverified.
