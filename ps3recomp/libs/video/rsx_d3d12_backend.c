@@ -9104,10 +9104,30 @@ static int hz_cmp_f(const void* a, const void* b) { const float x = *(const floa
  * RSX fence (< 0.5 ms); rsx-direct = it waited >= 0.5 ms while the FIFO thread itself was blocked on the render
  * thread or the GPU (>= 0.5 ms of the wait); fifo-walk = it waited while the FIFO thread was walking (incl. walking
  * late because of an earlier GPU wait). rf-sat = render thread idle < 0.5 ms (its cycle fills the frame). */
+#include "rsx_bench_telem.h"
+
+static void v243c_rfbound_report(int phase, int n, int nM, int nD, int nF, int nS, const double a[12], double ms)
+{
+    extern volatile int g_abx;
+    fprintf(stderr, "[RFBOUND] v243C %d world frames: main-bound %d | rsx-direct %d | fifo-walk %d | rf-saturated %d | means ms: frame %.2f"
+                    " fence %.2f (walk %.2f rf %.2f gpu %.2f other %.2f) fifo-wait rf %.2f gpu %.2f | rf exec %.2f gpuwait %.2f idle %.2f | tw(all) %.2f | abx 0x%X phase %d%c",
+            n, nM, nD, nF, nS, a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n, a[5] / n, a[6] / n, a[7] / n, a[8] / n, a[9] / n, a[10] / n, a[11] / n,
+            (unsigned)g_abx, phase, 10);
+    {   /* v243C RFBOUND2: the walker's side of the fence wait (cellGcmSys.c g_v243c_st) */
+        extern volatile long long g_v243c_st[16]; static long long l2[16];
+        long long d2[16]; for (int k = 0; k < 16; k++) { d2[k] = g_v243c_st[k] - l2[k]; l2[k] = g_v243c_st[k]; }
+        fprintf(stderr, "[RFBOUND2] v243C per frame: %.1f put stores, %.2f fence waits (backlog %.1f KB, %.2f ms after the last put), ACQUIRE spins %.2f = %.3f ms (%.3f ms while main waits)%c",
+                d2[0] / (double)n, d2[1] / (double)n, d2[1] ? d2[2] / 1024.0 / d2[1] : 0.0, d2[1] ? d2[3] * ms / d2[1] : 0.0,
+                d2[6] / (double)n, d2[4] * ms / (double)n, d2[5] * ms / (double)n, 10);
+        fprintf(stderr, "[RFBOUND3] v243C walker per put: %.2f puts drained/frame, put -> drained %.2f ms, inside the FIFO walk %.2f ms%c",
+                d2[10] / (double)n, d2[10] ? d2[8] * ms / d2[10] : 0.0, d2[10] ? d2[9] * ms / d2[10] : 0.0, 10);
+    }
+}
+
 static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, double idle, double fw, double fg, double tw)
 {
     extern volatile long long g_v243c_fence_qpc[8]; extern int v243c_rfbound_on(void);
-    extern volatile int g_abx, g_ab_phase;
+    extern volatile int g_ab_phase;
     if (!v243c_rfbound_on()) return;
     static LARGE_INTEGER qf; static long long last[8]; static int init = 0, n = 0, nM = 0, nD = 0, nF = 0, nS = 0;
     static double a[12];
@@ -9115,27 +9135,24 @@ static void v243c_rfbound_frame(double frame_ms, double rf_ms, double gpu_ms, do
     double q[8], fence = 0;
     for (int k = 0; k < 8; k++) { const long long v = g_v243c_fence_qpc[k]; q[k] = (double)(v - last[k]) * 1000.0 / (double)qf.QuadPart; last[k] = v; fence += q[k]; }
     if (!init) { init = 1; return; }
+    static int batch_phase;
+    const int phase = g_ab_phase;
+    if (ps3_bench_telem() && phase != batch_phase) {
+        if (n) v243c_rfbound_report(batch_phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart);
+        batch_phase = phase;
+        n = nM = nD = nF = nS = 0;
+        memset(a, 0, sizeof a);
+        return;  /* The interval since the previous frame crossed the phase boundary. */
+    }
     const double qr = q[5] + q[6];
     if (fence < 0.5) nM++; else if (qr >= 0.5) nD++; else nF++;
     if (idle < 0.5) nS++;
     const double v[12] = { frame_ms, fence, q[2], q[5], q[6], q[1] + q[3] + q[4] + q[0] + q[7], fw, fg, rf_ms, gpu_ms, idle, tw };
     for (int k = 0; k < 12; k++) a[k] += v[k];
     if (++n == 300) {
-        fprintf(stderr, "[RFBOUND] v243C 300 world frames: main-bound %d | rsx-direct %d | fifo-walk %d | rf-saturated %d | means ms: frame %.2f"
-                        " fence %.2f (walk %.2f rf %.2f gpu %.2f other %.2f) fifo-wait rf %.2f gpu %.2f | rf exec %.2f gpuwait %.2f idle %.2f | tw(all) %.2f | abx 0x%X phase %d%c",
-                nM, nD, nF, nS, a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n, a[5] / n, a[6] / n, a[7] / n, a[8] / n, a[9] / n, a[10] / n, a[11] / n,
-                (unsigned)g_abx, (int)g_ab_phase, 10);
-        n = nM = nD = nF = nS = 0; memset(a, 0, sizeof a);
-        {   /* v243C RFBOUND2: the walker's side of the fence wait (cellGcmSys.c g_v243c_st) */
-            extern volatile long long g_v243c_st[16]; static long long l2[16];
-            long long d2[16]; for (int k = 0; k < 16; k++) { d2[k] = g_v243c_st[k] - l2[k]; l2[k] = g_v243c_st[k]; }
-            const double ms = 1000.0 / (double)qf.QuadPart;
-            fprintf(stderr, "[RFBOUND2] v243C per frame: %.1f put stores, %.2f fence waits (backlog %.1f KB, %.2f ms after the last put), ACQUIRE spins %.2f = %.3f ms (%.3f ms while main waits)%c",
-                    d2[0] / 300.0, d2[1] / 300.0, d2[1] ? d2[2] / 1024.0 / d2[1] : 0.0, d2[1] ? d2[3] * ms / d2[1] : 0.0,
-                    d2[6] / 300.0, d2[4] * ms / 300.0, d2[5] * ms / 300.0, 10);
-            fprintf(stderr, "[RFBOUND3] v243C walker per put: %.2f puts drained/frame, put -> drained %.2f ms, inside the FIFO walk %.2f ms%c",
-                    d2[10] / 300.0, d2[10] ? d2[8] * ms / d2[10] : 0.0, d2[10] ? d2[9] * ms / d2[10] : 0.0, 10);
-        }
+        v243c_rfbound_report(phase, n, nM, nD, nF, nS, a, 1000.0 / (double)qf.QuadPart);
+        n = nM = nD = nF = nS = 0;
+        memset(a, 0, sizeof a);
     }
 }
 static void hz_frame_report(double frame_ms, double rf_ms, double gpu_ms, u32 draws, LARGE_INTEGER now, LARGE_INTEGER f)
@@ -9282,7 +9299,8 @@ static void slowframe_report(u32 draws)
           } else { nf = 0; wall = render = wait = 0; desc = zconv = 0; memset(hist, 0, sizeof hist); }
         }
         /* v82: per-PS3_AB-phase world fps (no PERF timers needed). One line per finished phase. */
-        { extern volatile int g_ab_mask; extern volatile int g_abx; static long long ab_last = -1; static u32 ab_n, ab_slow; static double ab_wall;
+        if (ps3_bench_telem()) rsx_bench_frame(draws, frame_ms);
+        else { extern volatile int g_ab_mask; extern volatile int g_abx; static long long ab_last = -1; static u32 ab_n, ab_slow; static double ab_wall;
           long long m = (long long)(g_ab_mask & 0xFF) | ((long long)(unsigned)g_abx << 8);   /* v132: the factorial bits are part of the phase key; v219: 64-bit (ABX bit 23+ made the key negative -> never printed) */
           if (m != ab_last) {
               if (ab_last >= 0 && ab_n >= 30)

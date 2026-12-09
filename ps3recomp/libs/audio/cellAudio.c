@@ -1258,6 +1258,10 @@ static void audio_mix_loop_paced(void)
     uint64_t next = audio_now_ns();
     unsigned long long n_blocks = 0, n_silent = 0, n_skips = 0;
     uint64_t stat_t0 = next;
+    extern volatile int g_ab_phase;
+    const char* bench_env = getenv("PS3_BENCH_TELEM");
+    const int bench = bench_env && strcmp(bench_env, "1") == 0;
+    int stat_phase = bench ? g_ab_phase : -1;
     printf("[cellAudio] Mixing thread started (clock-paced, fifo prime=%d)\n", prime);
     /* v139 eager consumption (ABX 0x20; AUDIO_AHEAD_BLOCKS, default 14 = 75 ms of total queued audio): play137/138 [audio-ring] maps
      * show the game's mixer writing in BURSTS -- 0..8 blocks ahead of the read index, i.e. it fills the whole
@@ -1348,22 +1352,27 @@ static void audio_mix_loop_paced(void)
 
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
           if (on && now - stat_t0 >= 5000000000ull) {
+              const int phase = bench ? g_ab_phase : -1;
+              char phase_label[64] = "";
+              if (bench)
+                  snprintf(phase_label, sizeof phase_label, " phase %d window_ms %.3f",
+                           stat_phase == phase ? phase : -1, (double)(now - stat_t0) / 1e6);
               if (audio_telem_enabled() || s_n_pads > 0 || n_skips > 0 || s_n_late_gaps > 0) {
                   double sec = (double)(now - stat_t0) / 1e9;
                   extern volatile int g_abx;   /* v132 */
                   fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
                           "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
-                          "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)\n",
+                          "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)%s\n",
                           n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
                           s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
-                          s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
+                          s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx, phase_label);
                   if (audio_stretch_on())
                       fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
                               s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
                               s_st_steps ? s_st_rsum / (double)s_st_steps : 1.0, s_st_rmax);
               }
               s_st_steps = s_st_sx_steps = s_st_added = 0; s_st_rsum = 0; s_st_rmax = 0;
-              n_blocks = n_silent = n_skips = 0; s_n_pads = s_n_drops = 0; stat_t0 = now;
+              n_blocks = n_silent = n_skips = 0; s_n_pads = s_n_drops = 0; stat_t0 = now; stat_phase = phase;
               s_n_late_waits = s_late_wait_us = s_n_late_gaps = 0; s_n_plc_conceal = s_n_plc_fadein = 0; s_n_stall = s_n_stall_giveup = 0; n_eager = 0;
           } }
     }

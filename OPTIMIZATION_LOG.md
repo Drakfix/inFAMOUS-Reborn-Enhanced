@@ -88,3 +88,20 @@ Despite the audio fixes and incremental speedups, **normal open-city traversal s
 ## 6. Architectural Overhaul Plan
 
 **Superseded by [PERF_PLAN.md](PERF_PLAN.md)** (measurement-first ordering). See [OVERHAUL_ROADMAP.md](OVERHAUL_ROADMAP.md) for the full technical comparison with `soyjxck/dod3-recomp`, `irnutsmurt/Cubic.Heroes`, and `otavix010/gow-ascension-pc`, plus the 4-stage architectural overhaul roadmap, scope, LOC, and time estimates.
+
+---
+
+## 7. Phase 0 — Benchmark setup
+
+### Kept
+
+- Sections 3.1–3.2 add a two-run route, an opt-in 15-second parity capture, and an isolated Python analyzer with fixture tests. The capture keeps legacy A/B masks fixed.
+
+### Reverted
+
+- None.
+
+### Diagnostics
+
+- Benchmark parity uses the independent phase counter. Completed phases contain frame samples for p50/p99, RFBOUND windows split at phase boundaries, and phase-tagged audio windows. The analyzer excludes audio windows that cross a phase transition.
+- The enhanced Release build linked and all five isolated analyzer tests passed on synthetic fixtures. Gameplay measurements and the noise floor are pending the two baseline captures.
