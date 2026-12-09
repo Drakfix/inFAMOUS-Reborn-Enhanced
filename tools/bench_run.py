@@ -1,6 +1,7 @@
 """Capture and package two inFamous benchmark runs from the same launcher."""
 
 import argparse
+import os
 from datetime import datetime
 from pathlib import Path
 import subprocess
@@ -28,14 +29,19 @@ def wait_for_log(log):
     raise RuntimeError(f"Timed out waiting for the game to finish writing {log.name}")
 
 
-def capture(game, disc, folder, run):
+def capture(game, disc, folder, run, *, cap_check=False):
     stderr = folder / f"bench-{run}.err.log"
     stdout = folder / f"bench-{run}.out.log"
-    print(f"Run {run}/2: start from the safe-zone exit, run the three-minute loop, then do the explosion segment.",
-          flush=True)
+    env = None
+    if cap_check:
+        env = dict(os.environ, UI_FPS_CAP="40", INFAMOUS_FPS_CAP="40")
+        print("FPS cap check at 40 FPS. Load into gameplay, wait briefly, then quit normally.", flush=True)
+    else:
+        print(f"Run {run}/2: start from the safe-zone exit, run the three-minute loop, then do the explosion segment.",
+              flush=True)
     started = monotonic()
     with stdout.open("wb") as out, stderr.open("wb") as err:
-        result = subprocess.run([game, disc], stdout=out, stderr=err, check=False)
+        result = subprocess.run([game, disc], stdout=out, stderr=err, env=env, check=False)
     elapsed = monotonic() - started
     wait_for_log(stderr)
     with stderr.open(encoding="utf-8", errors="replace") as log:
@@ -45,7 +51,7 @@ def capture(game, disc, folder, run):
     if result.returncode:
         raise RuntimeError(f"Run {run} exited with code {result.returncode}. See {stderr.name}")
     notes = f"Run {run} lasted {elapsed:.0f} s from launch to exit."
-    if elapsed < 180:
+    if not cap_check and elapsed < 180:
         notes += " This is shorter than the street segment alone."
     print(notes, flush=True)
     return stderr, notes
@@ -55,6 +61,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path)
     parser.add_argument("disc", type=Path)
+    parser.add_argument("--check-fps-cap", action="store_true", help="Run a single deliberately capped capture")
     args = parser.parse_args()
 
     output = Path.cwd() / "bench-runs"
@@ -63,31 +70,43 @@ def main():
     folder = Path(mkdtemp(prefix=prefix, dir=output))
     print(f"Benchmark captures will be saved in {folder}", flush=True)
     try:
-        first, first_note = capture(args.game.resolve(), args.disc.resolve(), folder, 1)
-        input("Press Enter for run 2. Wait 6 seconds at the menu, then resume from the same checkpoint. ")
-        second, second_note = capture(args.game.resolve(), args.disc.resolve(), folder, 2)
+        game, disc = args.game.resolve(), args.disc.resolve()
+        first, first_note = capture(game, disc, folder, 1, cap_check=args.check_fps_cap)
+        logs, notes = [first], [first_note]
+        if not args.check_fps_cap:
+            input("Press Enter for run 2. Wait 6 seconds at the menu, then resume from the same checkpoint. ")
+            second, second_note = capture(game, disc, folder, 2)
+            logs.append(second)
+            notes.append(second_note)
 
         report = folder / "report.md"
         result = subprocess.run(
-            [sys.executable, "-I", "-X", "utf8", str(ANALYZER), str(first), str(second)],
+            [sys.executable, "-I", "-X", "utf8", str(ANALYZER), *map(str, logs)],
             stdout=subprocess.PIPE, encoding="utf-8", check=False,
         )
         if result.returncode not in (0, 1):
             raise RuntimeError(f"Analyzer exited with code {result.returncode}")
+        title = "inFamous FPS cap check" if args.check_fps_cap else "inFamous benchmark"
         report.write_text(
-            f"# inFamous benchmark\n\n- {first_note}\n- {second_note}\n\n{result.stdout}",
+            f"# {title}\n\n" + "".join(f"- {note}\n" for note in notes) + f"\n{result.stdout}",
             encoding="utf-8",
         )
 
         bundle = folder.with_suffix(".zip")
         with ZipFile(bundle, "x", compression=ZIP_DEFLATED) as archive:
-            for path in (report, first, second):
+            for path in (report, *logs):
                 archive.write(path, arcname=path.name)
     except (OSError, RuntimeError, EOFError, KeyboardInterrupt) as error:
         print(f"Benchmark stopped. Captured files are in {folder}. {error}", file=sys.stderr)
         return 1
 
     print(f"Share this ZIP: {bundle}")
+    if args.check_fps_cap:
+        expected = ("**Verdict: INVALID**", "FPS cap active at startup", "FPS cap active in game")
+        if not all(message in result.stdout for message in expected):
+            print("FPS cap check did not confirm all expected cap markers. See report.md.", file=sys.stderr)
+            return 1
+        print("FPS cap check confirmed: INVALID (FPS cap active).")
     return 0
 
 

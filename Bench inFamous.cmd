@@ -218,7 +218,9 @@ set "VCACHE_MB=1536"
 rem Optional local experiment flags. Keep empty for the baseline.
 rem set "FEATURE=1"
 rem set "FEATURE_PHASE=1"
-python -I "%BENCH_ROOT%tools\bench_run.py" "%GAME_EXE%" "%GAME_ELF%"
+set "BENCH_MODE="
+if /i "%~1"=="--check-fps-cap" set "BENCH_MODE=--check-fps-cap"
+python -I "%BENCH_ROOT%tools\bench_run.py" "%GAME_EXE%" "%GAME_ELF%" %BENCH_MODE%
 set "RC=%ERRORLEVEL%"
 popd
 pause
