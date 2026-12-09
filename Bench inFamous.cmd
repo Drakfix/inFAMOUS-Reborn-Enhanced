@@ -220,6 +220,17 @@ rem set "FEATURE=1"
 rem set "FEATURE_PHASE=1"
 set "BENCH_MODE="
 if /i "%~1"=="--check-fps-cap" set "BENCH_MODE=--check-fps-cap"
+if /i "%~1"=="--diag" set "BENCH_MODE=--diag"
+if /i "%~1"=="--lod" (
+  if "%~2"=="1.0" set "BENCH_MODE=--lod 1.0"
+  if "%~2"=="1.25" set "BENCH_MODE=--lod 1.25"
+  if "%~2"=="1.5" set "BENCH_MODE=--lod 1.5"
+  if not defined BENCH_MODE (
+    echo Use --lod with 1.0, 1.25, or 1.5.
+    popd
+    exit /b 2
+  )
+)
 python -I "%BENCH_ROOT%tools\bench_run.py" "%GAME_EXE%" "%GAME_ELF%" %BENCH_MODE%
 set "RC=%ERRORLEVEL%"
 popd

@@ -46,3 +46,16 @@ Only the pooled verdict decides the result. Per-run verdicts are informational a
 ## One-run FPS-cap check
 
 From PowerShell in the repo root, run `& '.\Bench inFamous.cmd' --check-fps-cap`. This launches one 40 FPS capture. Resume into gameplay, wait briefly, then quit normally. Confirm the launcher prints `INVALID (FPS cap active)` and send the ZIP it prints. The regular route and second launch are unnecessary for this check.
+
+## Phase 1 diagnostic captures
+
+Use the same reference route for each launch, including the short explosion segment. Leave VSync and the FPS cap off. From PowerShell in the repo root:
+
+```powershell
+& '.\Bench inFamous.cmd' --diag
+& '.\Bench inFamous.cmd' --lod 1.0
+& '.\Bench inFamous.cmd' --lod 1.25
+& '.\Bench inFamous.cmd' --lod 1.5
+```
+
+The first command collects two runs with the instruments on in phase 1. Press Enter in the launcher between runs and wait six seconds at the menu before resuming run 2. Each LOD command collects one run with the instruments off. Quit the game normally after each route and send the four ZIPs. [Instrumentation and accounting notes](docs/perf/phase1-instrumentation.md)

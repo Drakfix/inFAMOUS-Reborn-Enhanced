@@ -40,6 +40,19 @@ RFBOUND = re.compile(
     rf"fence ({NUMBER}) \(walk ({NUMBER}) [^)]*\).*?\| rf exec ({NUMBER}) "
     rf".*?\| tw\(all\) ({NUMBER}) \| abx 0x[\da-fA-F]+ phase (\d+)"
 )
+RFBOUND3 = re.compile(
+    rf"\[RFBOUND3\].*?({NUMBER}) puts drained/frame,.*?inside the FIFO walk ({NUMBER}) ms"
+    rf"(?: \| phase (\d+) frames (\d+) puts (\d+) walk_total_ms ({NUMBER}) draws (\d+))?"
+)
+DIAG_LINE = re.compile(r"^\[(TWDECOMP|FIFOPROF|TEXCHURN)\] ")
+DIAG_FIELDS = {
+    "TWDECOMP": {"frames", "wid", "exec", "pickup", "idle", "unknown", "total",
+                 "classified", "other", "nonmain", "accounted"},
+    "FIFOPROF": {"puts", "known", "method", "vertex", "constants", "texture", "pipeline", "record", "other"},
+    "TEXCHURN": {"frames", "hashed", "changed", "unchanged", "fresh", "unused",
+                 "checks", "valid", "potential", "stale_epoch"},
+}
+FIFO_BUCKETS = ("method", "vertex", "constants", "texture", "pipeline", "record", "other")
 AUDIO = re.compile(
     rf"\[audio-rate\] ({NUMBER}) blocks/s .*?device underrun pads (\d+), "
     rf".*?late holes played (\d+) .*?give-ups (\d+),.*? phase (-?\d+) window_ms ({NUMBER})"
@@ -76,6 +89,74 @@ class Phase:
 
 
 @dataclass
+class Diagnostic:
+    totals: Counter = field(default_factory=Counter)
+    problems: list = field(default_factory=list)
+
+    def add(self, key, count, fields):
+        for name, value in fields.items():
+            self.totals[key, name] += value
+        self.totals[key, "samples"] += count
+
+    def merge(self, other):
+        self.totals.update(other.totals)
+        self.problems.extend(other.problems)
+
+
+def outside_budget(actual, expected):
+    return abs(actual - expected) > max(0.0001, abs(expected) * 0.05)
+
+
+def record_diagnostics(output, phase, rows, rf, walk):
+    if walk:
+        output.add("RFBOUND3", walk["frames"], {
+            "walk": walk["ms"], "puts": walk["puts"], "draws": walk["draws"],
+            "draw_frames": walk["draw_frames"],
+        })
+    for tool, item in rows:
+        if tool == "TWDECOMP":
+            n = item["frames"]
+            if "wid" in item:
+                output.add(f"w{int(item['wid'])}", n, {
+                    k: item[k] * n for k in ("exec", "pickup", "idle", "unknown")
+                })
+                continue
+            output.add(tool, n, {k: item[k] * n for k in (
+                "total", "classified", "unknown", "other", "nonmain", "accounted"
+            )})
+            explained = sum(item[k] for k in ("classified", "unknown", "other", "nonmain"))
+            workload = [row for tag, row in rows if tag == tool and "wid" in row]
+            detail = sum(sum(row[k] for k in ("exec", "pickup", "idle")) * row["frames"] for row in workload)
+            unresolved = sum(row["unknown"] * row["frames"] for row in workload)
+            if (outside_budget(explained, item["total"]) or outside_budget(explained, item["accounted"])
+                    or outside_budget(detail, item["classified"] * n)
+                    or outside_budget(unresolved, item["unknown"] * n)):
+                output.problems.append(f"Phase {phase} TWDECOMP accounting gap exceeds 5% of task-wait")
+            if rf.rf_frames == n and outside_budget(item["total"] * n, rf.rf_times["Task-wait (all)"]):
+                output.problems.append(f"Phase {phase} TWDECOMP total differs from RFBOUND tw(all) by more than 5%")
+        elif tool == "FIFOPROF":
+            n = item["puts"]
+            fields = {k: item[k] for k in (*FIFO_BUCKETS, "known")}
+            if walk and walk["puts"]:
+                # FIFO and renderer publish on different threads. Normalize
+                # matched puts by the same phase's observed puts/world frame.
+                fields["world_frames"] = n * walk["frames"] / walk["puts"]
+                fields.update({f"world_{k}": fields[k] for k in (*FIFO_BUCKETS, "known")})
+            output.add(tool, n, fields)
+            if outside_budget(sum(item[k] for k in FIFO_BUCKETS), item["known"]):
+                output.problems.append(f"Phase {phase} FIFOPROF self times differ from matched RFBOUND3 walk by more than 5%")
+            if walk and walk["puts"] == n and outside_budget(item["known"], walk["ms"]):
+                output.problems.append(f"Phase {phase} FIFOPROF total differs from reported RFBOUND3 walk by more than 5%")
+        else:
+            output.add(tool, item["frames"], {k: v for k, v in item.items() if k != "frames"})
+            if (item["hashed"] != sum(item[k] for k in ("changed", "unchanged", "fresh", "unused"))
+                    or item["checks"] != item["changed"] + item["unchanged"]
+                    or not item["valid"] <= item["potential"] <= item["unchanged"]
+                    or item["stale_epoch"] > item["checks"]):
+                output.problems.append(f"Phase {phase} TEXCHURN checksum counts do not balance")
+
+
+@dataclass
 class Capture:
     phases: tuple = field(default_factory=lambda: (Phase(), Phase()))
     checks: Counter = field(default_factory=Counter)
@@ -83,6 +164,8 @@ class Capture:
     fps_pairs: list = field(default_factory=list)
     audio_pairs: list = field(default_factory=list)
     eligible_unpaired: int = 0
+    diagnostic: tuple = field(default_factory=lambda: (Diagnostic(), Diagnostic()))
+    diagnostic_requested: bool = False
 
 
 def read_capture(lines):
@@ -91,6 +174,9 @@ def read_capture(lines):
     summaries = {}
     rf = defaultdict(Phase)
     audio = defaultdict(Phase)
+    diag_rows = defaultdict(list)
+    walks = defaultdict(Counter)
+    previous_rf = None
     startup_seen = False
     active_pacing = set()
     for line in lines:
@@ -123,12 +209,44 @@ def read_capture(lines):
         if match := RFBOUND.search(line):
             frames, *values, phase = match.groups()
             frames = int(frames)
+            previous_rf = (int(phase), frames)
             stats = rf[int(phase)]
             stats.rf_frames += frames
             stats.rf_classes.update(dict(zip(RF_CLASSES, map(int, values[:4]))))
             stats.rf_times.update(
                 {name: float(value) * frames for name, value in zip(RF_TIMES, values[4:])}
             )
+        if match := RFBOUND3.search(line):
+            per_frame, per_put_ms, phase, frames, puts, walk_ms, draws = match.groups()
+            if phase is None and previous_rf:
+                phase, frames = previous_rf
+                puts = round(float(per_frame) * frames)
+                walk_ms = puts * float(per_put_ms)
+            if phase is not None:
+                stats = walks[int(phase)]
+                stats["frames"] += int(frames)
+                stats["puts"] += int(puts)
+                stats["ms"] += float(walk_ms)
+                if draws is not None:
+                    stats["draws"] += int(draws)
+                    stats["draw_frames"] += int(frames)
+        if line.startswith("[DIAG]"):
+            capture.diagnostic_requested = True
+        if match := DIAG_LINE.match(line):
+            tool = match[1]
+            capture.diagnostic_requested = True
+            fields = dict(re.findall(rf"(\w+)=({NUMBER})", line[match.end():]))
+            if "phase" not in fields:
+                continue
+            phase = int(fields.pop("phase"))
+            if not fields.keys() <= DIAG_FIELDS[tool]:
+                continue
+            required = DIAG_FIELDS[tool]
+            if tool == "TWDECOMP":
+                required = ({"frames", "wid", "exec", "pickup", "idle", "unknown"} if "wid" in fields else
+                            {"frames", "total", "classified", "unknown", "other", "nonmain", "accounted"})
+            if fields.keys() == required:
+                diag_rows[phase].append((tool, {k: float(v) for k, v in fields.items()}))
         if match := AUDIO.search(line):
             rate, pads, holes, giveups, phase, window = match.groups()
             if int(phase) >= 0:
@@ -170,6 +288,7 @@ def read_capture(lines):
             stats.slow += slow
             stats.merge(rf[phase])
             stats.merge(audio[phase])
+            record_diagnostics(capture.diagnostic[phase & 1], phase, diag_rows[phase], rf[phase], walks[phase])
             fps.append(frames * 1000 / wall_ms)
         capture.fps_pairs.append(tuple(fps))
         if audio[even].audio_ms and audio[odd].audio_ms:
@@ -277,6 +396,55 @@ def format_value(value, signed=False):
     return format(value, sign + ("d" if isinstance(value, int) else ".2f"))
 
 
+def diagnostics_report(capture):
+    off, on = capture.diagnostic
+    metrics = [
+        ("RFBOUND3 FIFO walk (ms/world frame)", "RFBOUND3", "walk", "samples"),
+        ("RFBOUND3 FIFO walk (ms/drained put)", "RFBOUND3", "walk", "puts"),
+        ("RFBOUND3 drained puts/world frame", "RFBOUND3", "puts", "samples"),
+        ("Draws/world frame", "RFBOUND3", "draws", "draw_frames"),
+    ]
+    for wid in (2, 6, 9):
+        metrics.extend((f"TWDECOMP w{wid} {key} (ms/frame)", f"w{wid}", key, "samples")
+                       for key in ("exec", "pickup", "idle", "unknown"))
+    metrics.extend((f"TWDECOMP {key} (ms/frame)", "TWDECOMP", key, "samples")
+                   for key in ("total", "classified", "unknown", "other", "nonmain", "accounted"))
+    metrics.extend((f"FIFOPROF {key} (ms/drained put)", "FIFOPROF", key, "samples")
+                   for key in (*FIFO_BUCKETS, "known"))
+    metrics.extend((f"FIFOPROF {key} (ms/world frame, normalized)", "FIFOPROF", f"world_{key}", "world_frames")
+                   for key in (*FIFO_BUCKETS, "known"))
+    metrics.extend((f"TEXCHURN {key}/frame", "TEXCHURN", key, "samples")
+                   for key in ("hashed", "changed", "unchanged", "fresh", "unused", "valid", "potential", "stale_epoch"))
+    rows = []
+    for label, group, key, divisor in metrics:
+        values = [d.totals[group, key] / d.totals[group, divisor] if d.totals[group, divisor] else None
+                  for d in capture.diagnostic]
+        if any(v is not None for v in values):
+            rows.append(f"| {label} | {format_value(values[0])} | {format_value(values[1])} |")
+    lines = ["", "| Diagnostic | Phase 0 | Phase 1 |", "|---|---:|---:|", *rows] if rows else []
+    if not capture.diagnostic_requested:
+        return lines
+    problems = [*off.problems, *on.problems]
+    for group in ("TWDECOMP", "FIFOPROF", "TEXCHURN"):
+        if not on.totals[group, "samples"]:
+            problems.append(f"{group} has no matched phase-1 coverage")
+    lines.append("\nDiagnostic accounting: " + ("FAILED or incomplete." if problems else "within tolerance."))
+    lines.extend(f"- {problem}" for problem in problems)
+    known = on.totals["TWDECOMP", "total"]
+    if known:
+        coverage = on.totals["TWDECOMP", "classified"] / known
+        lines.append(f"TWDECOMP w2/w6/w9 classified coverage of tw(all): {coverage:.1%}.")
+        if coverage < 0.95:
+            lines.append("Other, non-main, and unresolved waits are shown separately. Use the per-workload split only for classified time.")
+    intvl = paired_interval(capture.fps_pairs)
+    if intvl:
+        cost = -100 * intvl[0] / mean(fps for fps, _ in capture.fps_pairs)
+        lines.append(f"Instrumentation FPS cost (ON vs OFF): {cost:+.2f}%.")
+        if cost > 3:
+            lines.append("Instrumentation cost exceeds 3%. Discount the timings and confirm conclusions with lighter instrumentation.")
+    return lines
+
+
 def render(capture, *, informational=False):
     off, on = map(metrics, capture.phases)
     table = ["| Metric | Phase 0 | Phase 1 | Delta (1 - 0) |", "|---|---:|---:|---:|"]
@@ -325,6 +493,7 @@ def render(capture, *, informational=False):
     table.extend(f"- {issue}" for issue in [*capture.issues, *coverage_issues(capture)])
     label = "Informational verdict" if informational else "Verdict"
     table.append(f"\n**{label}: {status}**" + (f" ({', '.join(reasons)})" if reasons else ""))
+    table.extend(diagnostics_report(capture))
     return "\n".join(table), status == "PASS"
 
 
@@ -346,6 +515,9 @@ def main():
             total.merge(phase)
         pooled.checks.update(capture.checks)
         pooled.fps_pairs.extend(capture.fps_pairs)
+        pooled.diagnostic_requested |= capture.diagnostic_requested
+        for total, stats in zip(pooled.diagnostic, capture.diagnostic):
+            total.merge(stats)
         pooled.audio_pairs.extend(capture.audio_pairs)
         pooled.eligible_unpaired += capture.eligible_unpaired
         pooled.issues.extend(f"{path.name}: {issue}" for issue in capture.issues)

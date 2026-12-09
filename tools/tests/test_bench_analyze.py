@@ -171,6 +171,36 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("p99 rose by more than 0.5 ms", result.stdout)
 
+    def test_diagnostic_fixture_reports_per_phase_and_checks_known_totals(self):
+        rows = FIXTURE.with_name("diag.txt").read_text(encoding="utf-8").splitlines()
+        baseline_result = bench.render(bench.read_capture(self.lines))[1]
+        capture = bench.read_capture([*self.lines, *rows])
+        report, verdict = bench.render(capture)
+        self.assertEqual(verdict, baseline_result)
+        self.assertIn("| RFBOUND3 FIFO walk (ms/world frame) | 23.00 | 24.00 |", report)
+        self.assertIn("| Draws/world frame | 15000.00 | 16000.00 |", report)
+        self.assertIn("| TWDECOMP w6 exec (ms/frame) | N/A | 3.00 |", report)
+        self.assertIn("| FIFOPROF vertex (ms/world frame, normalized) | N/A | 6.00 |", report)
+        self.assertIn("| TEXCHURN changed/frame | N/A | 100.00 |", report)
+        self.assertIn("Diagnostic accounting: within tolerance.", report)
+        self.assertIn("Instrumentation FPS cost", report)
+        capture.fps_pairs = [(40, 38)] * 2
+        self.assertIn("Instrumentation cost exceeds 3%", bench.render(capture)[0])
+
+    def test_diagnostic_accounting_flags_gaps_without_changing_gates(self):
+        rows = FIXTURE.with_name("diag.txt").read_text(encoding="utf-8").splitlines()
+        rows = [
+            row.replace("accounted=8.000000", "accounted=7.000000")
+               .replace("other=520.000000", "other=300.000000")
+               .replace("hashed=130000", "hashed=129999")
+            for row in rows
+        ]
+        report, verdict = bench.render(bench.read_capture([*self.lines, *rows]))
+        self.assertTrue(verdict)
+        self.assertIn("TWDECOMP accounting gap exceeds 5%", report)
+        self.assertIn("FIFOPROF self times differ", report)
+        self.assertIn("TEXCHURN checksum counts do not balance", report)
+
 
 if __name__ == "__main__":
     unittest.main()

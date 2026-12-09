@@ -1,0 +1,9 @@
+[DIAG] TWDECOMP=1 FIFOPROF=1 TEXCHURN=1 DIAG_PHASE=1
+[RFBOUND3] v243C walker per put: 1.00 puts drained/frame, put -> drained 24.00 ms, inside the FIFO walk 23.00 ms | phase 0 frames 130 puts 130 walk_total_ms 2990.000000 draws 1950000
+[RFBOUND3] v243C walker per put: 1.00 puts drained/frame, put -> drained 25.00 ms, inside the FIFO walk 24.00 ms | phase 1 frames 130 puts 130 walk_total_ms 3120.000000 draws 2080000
+[TWDECOMP] phase=1 frames=130 wid=2 exec=1.000000 pickup=0.500000 idle=0.500000 unknown=0.000000
+[TWDECOMP] phase=1 frames=130 wid=6 exec=3.000000 pickup=1.000000 idle=0.500000 unknown=0.000000
+[TWDECOMP] phase=1 frames=130 wid=9 exec=0.200000 pickup=0.200000 idle=0.100000 unknown=0.000000
+[TWDECOMP] phase=1 frames=130 total=8.000000 classified=7.000000 unknown=0.000000 other=0.500000 nonmain=0.500000 accounted=8.000000
+[FIFOPROF] phase=1 puts=130 known=3120.000000 method=650.000000 vertex=780.000000 constants=520.000000 texture=130.000000 pipeline=130.000000 record=390.000000 other=520.000000
+[TEXCHURN] phase=1 frames=130 hashed=130000 changed=13000 unchanged=104000 fresh=11700 unused=1300 checks=117000 valid=1300 potential=90000 stale_epoch=100000
