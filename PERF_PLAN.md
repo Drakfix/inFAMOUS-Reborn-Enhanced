@@ -38,10 +38,17 @@ The current-area reference is the uncapped safe-zone route in `BENCH_ROUTE.md` a
 | Main-thread RSX fence wait | **2.0 ms** | RFBOUND fence |
 | Main path, including SPU waits | **≈23 ms** | Estimate from 25.2 ms frame time minus 2.0 ms fence wait |
 | Main-thread task-wait | **10.1 ms** | RFBOUND tw(all), part of the main path |
+| FIFO walk per frame | **23.9 ms** | `[RFBOUND3]` "inside the FIFO walk", mean of the 41 one-put windows in each capture (23.90 / 23.88 ms) |
 | Render-thread execution | **16.5 ms** | RFBOUND rf exec |
 | FIFO-walk class | **57%** | Share of RFBOUND world frames |
 
-**Phase 2 alone has a ceiling of about +8% FPS on this route.** Even if parallel draw prep removes the entire observed fence wait, the frame estimate falls from 25.2 to about 23.2 ms, or roughly 39.7 to 43 FPS. Actual gains depend on how much wait it removes. Start diagnostics with D1 because the roughly 10 ms of task-wait is a large part of the remaining main path.
+**The main path (≈23 ms) and the FIFO walk (23.9 ms) are nearly balanced.** The two threads run concurrently, so the slower one sets the frame time, and right now they are within about 1 ms of each other. Shrinking only one moves the limit to the other almost immediately:
+
+- **FIFO work alone (Phase 2):** ceiling of about +8%. Removing the whole 2.0 ms fence wait brings the frame from 25.2 to about 23.2 ms (39.7 → 43 FPS), then the main path is the limit.
+- **Main-path work alone (Phase 4, from D1):** ceiling of about +5%. Once the main path is faster than the FIFO walk, the frame cannot drop much below 23.9 ms (39.7 → ~42 FPS).
+- **Larger gains need both stages to shrink.** Reaching 50 FPS (20 ms) needs the main path *and* the FIFO walk each under about 20 ms.
+
+Start diagnostics with D1, because the roughly 10 ms of task-wait is the largest single item on the main path. But treat the main path and the FIFO walk as one paired target, not as alternatives. Report both after every phase.
 
 The earlier heavy-street profile in `infamous-recomp/profile.err.log` remains useful context. It measured 28.66 ms frames, 4.74 ms fence wait, 21.5 ms render execution, 12.5 ms task-wait, and FIFO-walk in 278 of 300 frames. Use the current-area reference for route comparisons.
 
@@ -124,9 +131,9 @@ Run **D1 first** on the current-area reference. Use its result to assess the mai
 ### Decision table (fill in at the end of Phase 1 and get the user's approval before Phase 2)
 | Diagnostic question | Evidence to record | Decision |
 |---|---|---|
-| **D1 first:** What accounts for the 10.1 ms task-wait? | Execution, queued latency, and idle-poll time on the reference route | If queued latency plus idle polling accounts for more than half the measured wait, choose SPURS scheduling for the main-path work. If execution dominates, choose SPU code generation. If neither dominates, collect more evidence before choosing. |
+| **D1 first:** What accounts for the 10.1 ms task-wait? | Execution, queued latency, and idle-poll time on the reference route | If queued latency plus idle polling accounts for more than half the measured wait, choose SPURS scheduling for the main-path work. If execution dominates, choose SPU code generation. If neither dominates, collect more evidence before choosing. Estimate how many ms the chosen path removes from the main path. Any reduction below the 23.9 ms FIFO walk is only realized once FIFO work also shrinks, so state the expected FPS for main-path work alone (≈ +5% ceiling) and combined with Phase 2. |
 | D2: Why did texture write-watch miss? | Real texture change rate and the cause of missed skips | Choose the Phase 3A approach based on whether the problem is bookkeeping, shared-page writes, or genuine texture churn. |
-| D3: How much FIFO self time can move to workers? | Parallelizable self time and its effect on the observed 2.0 ms fence wait | Compare the estimated gain with the baseline noise and the roughly +8% Phase 2 ceiling before recommending Phase 2. |
+| D3: How much FIFO self time can move to workers? | Parallelizable self time, the resulting FIFO walk ms/frame, and its effect on the observed 2.0 ms fence wait | Compare the estimated gain with the baseline noise and the roughly +8% Phase 2 ceiling before recommending Phase 2. Phase 2 is still needed even when D1 wins, because the 23.9 ms FIFO walk caps main-path gains. |
 | D4: How does draw distance shift the bottleneck? | Milliseconds per 1,000 draws on FIFO and render, task-wait, and FPS at each scale | Identify which optimization or draw-distance setting helps at each workload. |
 
 
@@ -143,7 +150,7 @@ Run **D1 first** on the current-area reference. Use its result to assess the mai
 3. The FIFO thread publishes the frame to the render thread only after every worker has finished.
 4. **`DRAWPREP_MT_CHECK=1`:** run the old serial path *and* the parallel path for every draw and `memcmp` the resulting `D3D12DrawRecord` (excluding fields that are legitimately pointer/heap-slot dependent; list them in a comment). Report mismatches.
 5. Gates: `DRAWPREP_MT=1`, `DRAWPREP_MT_PHASE`.
-6. **Reference-route ceiling:** about +8% from FIFO work alone (roughly 39.7 → 43 FPS). Use D3 to estimate a realistic gain and `[RFBOUND]` to identify the remaining limit.
+6. **Reference-route ceiling:** about +8% from FIFO work alone (roughly 39.7 → 43 FPS). Use D3 to estimate a realistic gain and `[RFBOUND]` to identify the remaining limit. Also report the new FIFO walk ms/frame from `[RFBOUND3]`, since it sets the ceiling for later main-path work.
 
 **Don't** do GPU vertex fetch (old Stage 4A) here. Vertex work is about 2.7 ms of the FIFO thread, and Phase 2 already parallelizes it.
 
@@ -209,4 +216,5 @@ Update `OPTIMIZATION_LOG.md` after each step. Use separate sections for kept, re
 ## 10. Realistic expectations
 - Phase 0+1: about 1–2 weeks including user runs. This produces no FPS, only decisions.
 - Phase 2: up to about +8% on the current-area reference. Phase 3: about +5–15% more once the FIFO thread is no longer the limit. Phase 4: depends on D1.
+- Phase 2 and Phase 4 each have a low ceiling alone (about +8% and +5%) because the main path and the FIFO walk are nearly balanced (section 2). Their gains compound only when both are done. Don't judge either phase as a failure only because its standalone gain is small.
 - 60 FPS at `LOD_CLASS_SCALE=1.5` is a stretch goal, not a promise. A solid 50+ with clean audio would be a success. D4 tells the user what lowering draw distance would buy instead.
