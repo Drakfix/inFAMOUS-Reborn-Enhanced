@@ -1,9 +1,10 @@
 @echo off
 rem Benchmark copy of the enhanced Play inFamous.cmd profile.
 setlocal
-pushd "%~dp0infamous-recomp" || exit /b 1
+set "BENCH_ROOT=%~dp0"
+pushd "%BENCH_ROOT%infamous-recomp" || exit /b 1
 set "GAME_EXE=build-enhanced\inFamousRecomp.exe"
-set "GAME_ELF=%~dp0Infamous (Europe) (Fr,De,Es,It,Nl)\PS3_GAME\USRDIR\EBOOT.elf"
+set "GAME_ELF=%BENCH_ROOT%Infamous (Europe) (Fr,De,Es,It,Nl)\PS3_GAME\USRDIR\EBOOT.elf"
 if not exist "%GAME_EXE%" (
   echo Missing "%GAME_EXE%". Rebuild the enhanced game first.
   popd
@@ -11,11 +12,6 @@ if not exist "%GAME_EXE%" (
 )
 if not exist "%GAME_ELF%" (
   echo Missing "%GAME_ELF%". Check the local European disc dump path.
-  popd
-  exit /b 1
-)
-if exist "bench.err.log" (
-  echo Move or rename infamous-recomp\bench.err.log before starting a new run.
   popd
   exit /b 1
 )
@@ -221,9 +217,8 @@ set "VCACHE_MB=1536"
 rem Optional local experiment flags. Keep empty for the baseline.
 rem set "FEATURE=1"
 rem set "FEATURE_PHASE=1"
-echo Benchmark stderr will be saved to "%CD%\bench.err.log".
-"%GAME_EXE%" "%GAME_ELF%" > "bench.out.log" 2> "bench.err.log"
+python -I "%BENCH_ROOT%tools\bench_run.py" "%GAME_EXE%" "%GAME_ELF%"
 set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" echo Game exited with code %RC%. See bench.err.log.
 popd
+pause
 exit /b %RC%

@@ -96,6 +96,7 @@ Despite the audio fixes and incremental speedups, **normal open-city traversal s
 ### Kept
 
 - Sections 3.1–3.2 add a two-run route, an opt-in 15-second parity capture, and an isolated Python analyzer with fixture tests. The capture keeps legacy A/B masks fixed.
+- One launcher invocation now captures both runs, saves them to a unique folder, and packages the logs and analyzer report. A Windows smoke test used a fixture in place of gameplay and confirmed that two sessions produce two separate ZIPs while preserving an existing log.
 
 ### Reverted
 
