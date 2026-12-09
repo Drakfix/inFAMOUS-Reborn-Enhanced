@@ -105,4 +105,19 @@ Despite the audio fixes and incremental speedups, **normal open-city traversal s
 ### Diagnostics
 
 - Benchmark parity uses the independent phase counter. Completed phases contain frame samples for p50/p99, RFBOUND windows split at phase boundaries, and phase-tagged audio windows. The analyzer excludes audio windows that cross a phase transition.
-- The enhanced Release build linked and all five isolated analyzer tests passed on synthetic fixtures. Gameplay measurements and the noise floor are pending the two baseline captures.
+- The enhanced Release build linked and all five isolated analyzer tests passed on synthetic fixtures.
+
+### Baseline captures (2026-12-08)
+
+Both safe-zone route captures used legacy mask `0x0` and ABX bits `0x83F` throughout. The sessions lasted 291 and 276 seconds from launch to exit. The analyzer used completed gameplay windows.
+
+| Capture | World frames (0 / 1) | FPS (0 / 1) | FPS delta | p50 ms (0 / 1) | p99 ms (0 / 1) | Frames > 50 ms (0 / 1) |
+|---|---:|---:|---:|---:|---:|---:|
+| Run 1 | 6,875 / 5,886 | 50.99 / 48.43 | −5.02% | 18.88 / 20.00 | 32.20 / 32.59 | 4 / 5 |
+| Run 2 | 5,858 / 5,796 | 48.89 / 48.37 | −1.08% | 20.01 / 20.28 | 32.68 / 32.53 | 6 / 2 |
+| Pooled | 12,733 / 11,682 | 50.00 / 48.40 | −3.21% | 19.37 / 20.13 | 32.29 / 32.53 | 10 / 7 |
+
+- Use **5.02%** as the working FPS noise floor for this route, the larger absolute within-run parity gap. This is an observed spread from two captures.
+- **CHECK** reported zero mismatches. **Audio** reported zero underrun pads. Pooled phase 0 / 1 audio rates were 186.99 / 187.06 blocks/s, late holes were 126 / 93, and give-ups were 5 / 3. Run 1 had 1 / 3 give-ups. Run 2 had 4 / 0.
+- The feature-test verdict was **FAIL** for both runs and the pooled comparison. This records baseline parity variance with identical feature settings.
+- FIFO-walk accounted for 13,868 of 24,413 RFBOUND frames (56.8%). Mean fence wait was 1.59 / 1.51 ms. The earlier heavy-street profile measured 278 of 300 frames (92.7%) and 4.74 ms fence wait. Recheck the bottleneck on the benchmark route before using that earlier profile to select an optimization.
