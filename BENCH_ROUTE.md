@@ -35,6 +35,30 @@ The remaining saved input settings are keyboard/mouse glyphs on, mouse speed 450
 
 The two phases alternate every six seconds inside each launch. Both run the same baseline settings. For later feature tests, use the same route, change only the feature flags, and set `<NAME>_PHASE=1` so phase 0 is OFF and phase 1 is ON.
 
+## Scripted route
+
+`tools/auto_route.py` drives a fixed, lighter route without a player. Use it for quick A/B checks and diagnostics. Confirm a phase's final result on the manual route above.
+
+```
+python -I tools/auto_route.py                 # two runs, same as Bench inFamous.cmd
+python -I tools/auto_route.py --diag
+python -I tools/auto_route.py --lod 1.25      # one run
+python -I tools/auto_route.py --heading 3     # skip the heading scan
+```
+
+Before starting, the save must resume on Zeke's rooftop, settings must match the table above, and the game must run fullscreen on the main display. The script takes over the mouse and keyboard. Leave the PC alone until it prints the launcher output. Ctrl+C in its console aborts and releases held keys.
+
+What it does on each run:
+
+1. Waits for the game window, taps Space at the menu (after about 6 s on run 2) and waits until the title shows more than 1,000 draws.
+2. Turns around, runs and jumps from the rooftop to the lower roof, then drops to the street.
+3. Checks 8 headings and faces the one with the most draws, unless `--heading` fixes it. It prints the chosen heading. Record it with the ZIP.
+4. Pans the camera right, left and back with a short strafe for 185 s (`--street-sec`).
+5. Aims and throws grenades, shock blasts and bolts at two fixed angles for 25 s (`--explosion-sec`).
+6. Closes the game with `WM_CLOSE` and presses Enter at the launcher prompts.
+
+The heading scan and the sleep-timed jumps make the landing spot vary slightly, so draws varied from about 9.4k to 9.7k per frame between sessions. Compare scripted runs only with the scripted-route reference in `PERF_PLAN.md` section 2.
+
 ## Analyze
 
 The launcher runs the analyzer automatically. To reanalyze a pair from an extracted ZIP, pass the two extracted paths to `python -I tools/bench_analyze.py`.

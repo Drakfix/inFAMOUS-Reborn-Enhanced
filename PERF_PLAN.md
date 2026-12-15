@@ -17,7 +17,8 @@ Read all of section 1 before writing any code. Most of this plan is about *provi
 3. **Every perf commit message includes numbers:** the `[ABFPS]` summary from the analyzer (section 3.2) for feature ON vs OFF from the same run, plus frame-time p50/p99 and the count of frames over 50 ms. No numbers, no commit. "Feels smoother" is not a result.
 4. **Every change that touches rendering, SPU or PPU semantics ships with a CHECK mode** (`<NAME>_CHECK=1`). It runs the old and new paths side by side and reports mismatches to stderr (`[<NAME>-CHECK] mismatch ...`). The CHECK run must show **0 mismatches** before the perf A/B counts.
 5. **A revert is a revert.** If you undo your own earlier change, the log entry says "reverted X (regressed Y)". Fixing a bug you introduced is not a gain and must not be listed under "What worked".
-6. **Don't do the user's part.** You cannot play the game. When a step needs a run, stop and give the user exactly what to run, what to do in game, and which log to send back (section 3.1). Don't guess results.
+6. **Don't do the user's part.** You cannot play the game by hand. When a step needs a manual-route run, stop and give the user exactly what to run, what to do in game, and which log to send back (section 3.1). Don't guess results.
+   - With the user's go-ahead for that test, you may run the **scripted route** yourself (`python -I tools/auto_route.py`, section 3.1). It is for quick A/B checks and diagnostics. Report its numbers against the scripted-route reference, never against the manual one. A phase's final result and any decision that depends on the dense-street workload still need the manual route.
 7. **Estimates in days, not minutes.** If a task will take more than about 2 days, split it into smaller steps that each produce something that can be checked.
 8. **Stop and report** (don't push on) if:
    - a CHECK mode shows mismatches you can't explain within one investigation pass;
@@ -41,6 +42,8 @@ The current-area reference is the uncapped safe-zone route in `BENCH_ROUTE.md` a
 | FIFO walk per frame | **23.9 ms** | `[RFBOUND3]` "inside the FIFO walk", mean of the 41 one-put windows in each capture (23.90 / 23.88 ms) |
 | Render-thread execution | **16.5 ms** | RFBOUND rf exec |
 | FIFO-walk class | **57%** | Share of RFBOUND world frames |
+
+**Scripted-route reference** (`tools/auto_route.py`, Phase 1 captures on the installer build, `LOD_CLASS_SCALE=1.5`, instruments off): **53.6–54.1 FPS**, frame **18.4–18.7 ms**, fence **1.5–2.0 ms**, main path **≈16.5–17.1 ms**, FIFO walk **17.0–17.3 ms**, rf exec **8.9–9.1 ms**, tw(all) **7.4–7.5 ms**, **52.5–58.7% FIFO-walk**, **≈9.4–9.7k draws/frame**. One run's A/A noise (19 pairs) was ±1.9 FPS (95% CI half-width). The route stands in one spot and pans the camera, so it is lighter than the dense street (13–16k draws) and its task-wait mix may differ. The analyzer's 36–44 FPS route warning is expected on it.
 
 **The main path (≈23 ms) and the FIFO walk (23.9 ms) are nearly balanced.** The two threads run concurrently, so the slower one sets the frame time, and right now they are within about 1 ms of each other. Shrinking only one moves the limit to the other almost immediately:
 
@@ -74,6 +77,7 @@ Nothing after this phase counts without it.
   - one fixed safe-zone checkpoint and a route through the dense open streets where traversal drops to 32–40 FPS (about 3 minutes plus 20–30 seconds of explosions);
   - the in-game settings to confirm (from `infamous-recomp/settings.ini`).
   - The user runs the route **twice** per test.
+- **Scripted route:** `python -I tools/auto_route.py [launcher args]` launches `Bench inFamous.cmd`, drives a fixed route with `SendInput` and closes the game itself (two runs, or one for `--lod` / `--check-fps-cap`). Nobody can use the PC while it runs. See `BENCH_ROUTE.md`, "Scripted route".
 - A/B is in-run: the same session alternates phases every 6 s and the analyzer pairs adjacent windows to reduce route variance. This is why every feature needs `_PHASE`.
 
 ### 3.2 Log analyzer (`tools/bench_analyze.py`, run with `python -I`)
