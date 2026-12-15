@@ -148,3 +148,29 @@ Both captures lasted 267 seconds, reported VSync and both frame caps off at star
 - Three or more rate-adjusted extra underrun pads fail the point-estimate gate. Late holes and give-ups retain the paired confidence-interval rule. The eight-extra-pad fixture failed as expected and all 11 analyzer tests passed.
 - The one-run 40 FPS cap check passed with both fixture logs and a live 47-second capture on 2026-12-09. `[BENCH]` reported VSync off and the 40 FPS cap active at startup. `[FPSCAP]` confirmed live pacing, including a 40.00 FPS interval with 400 of 400 frames waiting. Reanalysis returned **INVALID** and reported both cap markers. The uncapped reference remains the baseline.
 - **Pipeline balance on the reference:** `[RFBOUND3]` "inside the FIFO walk" averaged 23.90 / 23.88 ms across the 41 one-put windows in each capture. The main path is about 23 ms (25.2 ms frame minus 2.0 ms fence). The two stages are nearly balanced, so FIFO work alone is capped near +8% and main-path work alone near +5%. See PERF_PLAN.md section 2.
+
+---
+
+## 8. Phase 1 — Diagnostics (`perf/1-diag`, 2026-12-15)
+
+### Kept
+
+- Opt-in diagnostic instrumentation (`TWDECOMP`, `FIFOPROF`, `TEXCHURN`, `DIAG_PHASE`), analyzer support, and `--diag` / `--lod` launcher modes (`e5716ed`, `cf09e58`). No default behavior changed.
+- Installer lock/patch alignment (`64083aa`) so fresh builds match the SPU entry points added in `8fc1ba6`.
+
+### Reverted
+
+- None.
+
+### Diagnostics
+
+All four Phase 1 captures were collected on the fresh installer build (`build-install` / `build-enhanced`) using a deterministic automated rooftop-to-street sweep (~3 min street sweep + 25 s explosions, VSync/FPS cap off, 19 adjacent 6 s pairs per run). All runs passed audio health within tolerance (0 underrun pads) and 0 CHECK mismatches.
+
+- **New build / automated-route reference (`LOD_CLASS_SCALE=1.5`, instruments OFF):** `--diag` Phase 0 measured **54.12 FPS**, **58.7% FIFO-walk**, frame **18.44 ms**, fence **1.95 ms**, main path **~16.5 ms**, FIFO walk **17.03 ms** (Run 1 clean 1.00 put/frame), render exec **9.06 ms**, task-wait **7.44 ms**, and **9,653 draws/frame** (`--lod 1.5` matched closely at **53.56 FPS**, **52.5% FIFO-walk**, **17.34 ms** FIFO walk, **9,381 draws/frame**). This differs from the Phase 0 manual dense-street reference (`39.66 FPS`, `57.0%` FIFO-walk, `23.9 ms` FIFO walk, `10.1 ms` task-wait) by more than the ±1.39 FPS noise margin because the automated sweep draws fewer primitives/frame (~9.5k vs. ~13k–16k+) and runs on the rebuilt installer binary. The main-path / FIFO-walk balance (within ~0.2–0.5 ms, >50% FIFO-walk) is preserved.
+- **Accounting & instrumentation overhead:** `[TWDECOMP]` (`7.38 vs 7.38 ms`, 0.00% gap) and `[FIFOPROF]` (`19.35 vs 19.35 ms/put`, 0.00% gap) both passed the 5% accounting check. Combined `--diag` FPS cost was **-4.207 FPS (-7.77%, 95% CI [-5.900, -2.513] FPS)** (>3% threshold), driven almost entirely by `FIFOPROF` QPC scopes inside the FIFO walk (+2.24 ms/frame on Run 1, +1.56 ms fence wait); `TWDECOMP` (-0.06 ms) and `TEXCHURN` (-0.11 ms) overhead was negligible.
+- **D1 (`docs/perf/diag-1.md`):** Across classified waits (`6.56 ms`, 88.9% of `7.38 ms` `tw(all)`), **SPU execution is 4.52 ms (68.9%)**, pickup latency is **0.07 ms (1.1%)**, and idle-poll is **1.96 ms (29.9%)**. `w6` is **97.3% exec** (`2.15 / 2.21 ms`), `w9` is **100% exec** (`0.72 ms`), and `w2` is **45.6% exec / 54.1% idle-poll** (`1.65 / 1.96 ms`). **Decision:** Phase 4 **Path B (SPU compute — `spu_regions` for the 3 hot `w6` job modules)**, with `w2` idle-poll as a secondary follow-up.
+- **D2 (`docs/perf/diag-2.md`):** Out of **781.84 hashed textures/frame**, **777.38 (99.43%) are unchanged**, only **2.15 (0.27%) changed**, and **2.30 (0.29%)** are fresh uploads. Old `TEX_WW` conditions passed only **17.37/frame (2.22%)** (`stale_epoch = 4.66/frame`) due to shared 1 MB `VC_WW` chunk coverage/false-sharing and async epoch lag. **Decision:** Phase 3A **VEH page-guard (`vm_watch.c`)** for texture ranges only.
+- **D3 (`docs/perf/diag-3.md`):** FIFO self-time (`19.35 ms/put` raw, discounted to `17.2 ms` uninstrumented): **66.1% is parallelizable** (`vertex` 35.7% + `constants` 14.8% + `record` 15.6%) and **33.9% is sequential** (`method` 22.1% + `other` 6.1% + `pipeline` 3.6% + `texture` 2.1%). **Decision:** Proceed with **Phase 2 (parallel draw prep)**; `N = 3` workers project ~10.2 ms/frame FIFO walk on this sweep (~14.2 ms on the 23.9 ms Phase 0 reference), breaking the FIFO wall and unlocking Phase 4.
+- **D4 (`docs/perf/diag-4.md`):** `LOD 1.0` = 8,459 draws / 14.39 ms FIFO / 6.67 ms rf exec / 59.55 FPS (16.1% FIFO-walk); `LOD 1.25` = 8,694 draws / 14.95 ms FIFO / 7.17 ms rf exec / 58.62 FPS (24.9% FIFO-walk); `LOD 1.5` = 9,381 draws / 17.34 ms FIFO / 8.94 ms rf exec / 53.56 FPS (52.5% FIFO-walk). Slopes: **~3.20 ms / 1k draws on FIFO walk**, **~2.46 ms / 1k draws on rf exec**, **~0.05 ms / 1k draws on task-wait**. `1.25` is already near 60 FPS (main-bound); `1.5` crosses into FIFO-bound and needs Phase 2 -> 3A -> 4B.
+- Full decision table recorded in `docs/perf/phase1-decisions.md` (awaiting user approval before Phase 2).
+
