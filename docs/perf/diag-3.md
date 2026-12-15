@@ -10,9 +10,9 @@
 | Check | Run 1 | Run 2 | Pooled | Threshold / Status |
 |---|---:|---:|---:|---|
 | `RFBOUND3 FIFO walk` (Phase 1, ms/drained put) | 19.20 ms | 19.49 ms | 19.35 ms | Independent reference |
-| `FIFOPROF known` (Phase 1, ms/drained put) | 19.20 ms | 19.49 ms | 19.35 ms | **PASS** (0.00% gap, limit 5%) |
+| `FIFOPROF known` (Phase 1, ms/drained put) | 19.20 ms | 19.49 ms | 19.35 ms | Plumbing matches `RFBOUND3` by construction (unscoped time lands in `other`); real scoped coverage is **93.9%** (`other` = **6.1%**) |
 | `RFBOUND3 FIFO walk` (Phase 1, ms/world frame) | 19.27 ms | 19.56 ms | 19.41 ms | Independent reference |
-| `FIFOPROF known` (Phase 1, ms/world frame, norm.) | 19.27 ms | 19.56 ms | 19.41 ms | **PASS** (0.00% gap, limit 5%) |
+| `FIFOPROF known` (Phase 1, ms/world frame, norm.) | 19.27 ms | 19.56 ms | 19.41 ms | Plumbing matches `RFBOUND3` by construction (`other` = **6.1%**) |
 | `RFBOUND3 FIFO walk` (Phase 0 OFF, clean 1.00 put/f) | 17.03 ms | *see note* | *see note* | Run 1 OFF vs ON delta: **+2.24 ms (+13.2%)** |
 | `RFBOUND Fence while FIFO walks` OFF vs ON | 2.17 vs 3.77 ms | 1.69 vs 3.20 ms | 1.93 vs 3.49 ms | **+1.56 ms** |
 | Combined `--diag` paired FPS delta (ON vs OFF) | -4.156 FPS (-7.57%) | -4.257 FPS (-7.96%) | -4.207 FPS (-7.77%) | **> 3% cost — discount `FIFOPROF` timings** |
@@ -20,7 +20,7 @@
 > [!NOTE]
 > **Run 2 Phase 0 put-count artifact:** In `bench-2.err.log`, phase 12 (the initial world-load transition window) logged `340.37 puts drained/frame` (`102,110` tiny puts over 300 frames, `0.57 ms/put`), pulling Run 2 Phase 0's average to `17.95 puts/frame` (`26.45 ms/world frame`). Every subsequent Phase 0 gameplay window in Run 2 (phases 14, 16, 18, 20, 22...) ran at `1.00 puts/frame` and `~17.8–19.3 ms/put`. Run 1 Phase 0 (`17.03 ms/world frame`, `1.00 puts/frame`) and the uninstrumented `--lod 1.5` run (`17.34 ms/world frame`, `1.00 puts/frame`) give the clean uninstrumented FIFO walk baseline (~17.0–17.3 ms).
 
-**Instrumentation overhead discount:** The +7.77% FPS cost in `--diag` comes almost entirely from `RSX_FIFO_SCOPE` QPC calls inside the FIFO walk (+2.24 ms/frame on Run 1 across ~9,650 draws ≈ 230 ns/draw). All Phase 2 projections below discount raw `FIFOPROF` ms back to the uninstrumented FIFO walk (`17.2 ms` on this route; `23.9 ms` on the Phase 0 dense-street reference).
+**Instrumentation overhead discount:** The +7.77% FPS cost in `--diag` comes almost entirely from `RSX_FIFO_SCOPE` QPC calls inside the FIFO walk (+2.24 ms/frame on Run 1 across ~9,650 draws ≈ 230 ns/draw). Note that QPC cost is **per scope entry/exit, not proportional to category duration**, so a proportional discount may overstate categories entered many times per draw with small scopes (`vertex`, `constants`, `record`, `pipeline`, `texture`) relative to `method`. All Phase 2 projections below scale raw `FIFOPROF` ms back to the uninstrumented FIFO walk (`17.2 ms` on the scripted route; `23.9 ms` on the manual dense-street reference) as an upper-bound estimate.
 
 ---
 
@@ -28,7 +28,7 @@
 
 | Category | Run 1 (ms/put) | Run 2 (ms/put) | Pooled (ms/put) | Pooled (ms/frame, norm.) | Share of walk | Discounted (~17.2 ms) | Sequential vs. Parallelizable |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`vertex`** | 6.89 | 6.92 | **6.91** | 6.93 | **35.7%** | ~6.14 ms | **Parallelizable** (`vc_lookup`, `vib_build`, XXH3, index/vertex resolve) |
+| **`vertex`** | 6.89 | 6.92 | **6.91** | 6.93 | **35.7%** | ~6.14 ms | **Parallelizable with shared-state design** (`vc_lookup` shared vertex cache, vertex/index upload buffer, `vib_build`, XXH3 — see `PERF_PLAN.md` §5.2) |
 | **`method`** | 4.25 | 4.28 | **4.27** | 4.28 | **22.1%** | ~3.80 ms | **Sequential** (FIFO method decode & RSX register state tracking) |
 | **`record`** | 2.98 | 3.06 | **3.02** | 3.03 | **15.6%** | ~2.68 ms | **Parallelizable** (write `D3D12DrawRecord` into pre-allocated index slot) |
 | **`constants`** | 2.81 | 2.91 | **2.86** | 2.87 | **14.8%** | ~2.55 ms | **Parallelizable** (`vp_record_cb` constant staging from state snapshot) |
@@ -45,9 +45,10 @@ The roadmap's `39.4%` (`d3d12_draw_indexed_one`) and `14.9%` (`vp_record_cb`) fi
 ## 3. Parallelizable Share and Phase 2 Projection
 
 - **Must stay sequential (1 thread):** `method` (22.1%) + `other` (6.1%) + `pipeline` (3.6%) + `texture` (2.1%) = **33.9%** of FIFO walk. These depend on per-draw sequential RSX register/method state or sync points.
-- **Can move to worker threads (pure functions of per-draw state snapshot + guest memory):**
-  - **Full target (`vertex` + `constants` + `record`):** **66.1%** of FIFO walk (`12.79 / 19.35 ms` raw; `~11.37 ms` discounted on this route; `~15.80 ms` scaled to the 23.9 ms Phase 0 reference).
-  - **Conservative target (`vertex` + `constants` only):** **50.5%** of FIFO walk (`9.77 / 19.35 ms` raw).
+- **Can move to worker threads (requires explicit shared-state handling — not pure read-only):**
+  - `vertex` (`35.7%`) touches shared state: `vc_lookup` (the shared vertex cache) and the vertex/index upload buffer. `constants` (`14.8%`) touches the VP cache and constant staging ring. Per `PERF_PLAN.md` Section 5 item 2, shared caches need read-mostly lookups with per-worker insert queues merged at the frame boundary, or striped locks, with contention measured and kept under `1 ms/frame` (detailed in `docs/perf/phase2-design.md` before coding).
+  - **Full target (`vertex` + `constants` + `record`):** **66.1%** of FIFO walk (`12.79 / 19.35 ms` raw; `~11.37 ms` scaled on this route; `~15.80 ms` scaled to the 23.9 ms manual reference).
+  - **Conservative target (`vertex` + `constants` only):** **50.5%** of FIFO walk (`9.77 / 19.35 ms` raw). Even this conservative share (and after accounting for per-scope QPC skew) justifies Phase 2.
 - **Resulting FIFO walk with `N = 3` workers (`DRAWPREP_THREADS=3`, allowing ~15% snapshot/merge overhead):**
   - **Automated sweep (17.2 ms uninstrumented):** `5.8 ms` sequential + `11.4 ms / 3 * 1.15 ≈ 4.4 ms` parallel = **~10.2 ms/frame** (below the 12 ms target).
   - **Phase 0 dense-street reference (23.9 ms uninstrumented):** `8.1 ms` sequential + `15.8 ms / 3 * 1.15 ≈ 6.1 ms` parallel = **~14.2 ms/frame** (or **~12.6 ms** at `N = 4`).

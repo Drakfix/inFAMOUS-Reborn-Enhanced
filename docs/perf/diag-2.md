@@ -43,9 +43,9 @@
 
 ## 4. Decision for Phase 3A
 
-- **Choose VEH page-guard (`vm_watch.c`: `PAGE_READONLY` + vectored exception handler + 4 KB per-page dirty epoch) for texture ranges only.**
-- Why VEH over retrying `MEM_WRITE_WATCH` (`TEX_WW`):
-  - **4 KB page granularity** eliminates false sharing from 1 MB `VC_WW` chunks.
-  - **Zero polling overhead and zero async epoch lag:** dirty epochs update synchronously on the rare 2.15 writes/frame (0.27% change rate), instead of polling 225 MB every frame.
-  - **Correctness requirements (per `PERF_PLAN.md` 3A):** every host-side writer into guest memory (`sys_fs`, `cellFs`, `FIOS_HLE`, `cellSaveData`, any `ReadFile`/`memcpy` into `vm_base`) must call `vm_note_write()` first to avoid `ERROR_NOACCESS`, and `VM_WATCH_VERIFY=1` must cross-check skipped hashes against full checksums with **0 mismatches**.
+- **Choose "fix write-watch" (`TEX_WW` with texture-only ranges, its own epoch, and `TEX_WW_CHECK=1`),** per `PERF_PLAN.md` Section 4 ("if most are unchanged and the cause is fixable, Phase 3A is 'fix write-watch'").
+- Why fix write-watch first (with **VEH `vm_watch.c` as the fallback**):
+  - The measured miss causes are bookkeeping and tracker-sharing issues (`064f6c4` shared `VC_WW`'s 1 MB chunks and async epoch), not proof that texture pages share 4 KB pages with constantly written data.
+  - Decoupling texture write-watch into texture-only ranges with its own write-watch epoch/generation (and verifying with `TEX_WW_CHECK=1` at **0 mismatches**) avoids the invasiveness of VEH (`vm_note_write()` on every host `ReadFile`/`memcpy` into `vm_base`).
+  - **Fallback:** If `TEX_WW_CHECK=1` shows that misses still come from textures sharing pages with constantly written guest data, switch Phase 3A to VEH page-guard (`vm_watch.c`) with `VM_WATCH_VERIFY=1`.
 - **Expected payoff:** Eliminates nearly all ~775 redundant texture checksums/frame (99% of `TEXCS` hashing work), freeing the 3 `TEXCS` worker threads and removing most of the ~7 ms `tex` cost on the heavy-street reference.
