@@ -1,6 +1,6 @@
 # Diagnostic D4: Draw-Distance Cost Curve (`LOD_CLASS_SCALE`)
 
-**Captures (all single-run, instruments OFF, identical automated rooftop-to-street sweep + 25 s explosions):**
+**Captures (all single-run, instruments OFF, identical scripted (`tools/auto_route.py`) rooftop-to-street sweep + 25 s explosions):**
 - `LOD_CLASS_SCALE=1.0`: `infamous-recomp/bench-runs/20261215-161215-zpafdcx_.zip` (305 s)
 - `LOD_CLASS_SCALE=1.25`: `infamous-recomp/bench-runs/20261215-161726-icbyyawv.zip` (307 s)
 - `LOD_CLASS_SCALE=1.5`: `infamous-recomp/bench-runs/20261215-162239-md2wy8td.zip` (306 s)
@@ -36,6 +36,9 @@
 | **Render thread exec (`rf exec`)** | +2.27 ms | **~2.46 ms / 1k draws** |
 | **Main-thread task-wait (`tw(all)`)** | +0.05 ms | **~0.05 ms / 1k draws** (flat) |
 | **Main path (`Frame - Fence`)** | +0.62 ms | **~0.67 ms / 1k draws** |
+
+> [!NOTE]
+> The ~3.20 ms per 1,000 draws FIFO slope does not extrapolate linearly to heavy streets: applied linearly it would predict over 30 ms at 13k draws, whereas the manual reference measured 23.9 ms. Draw count alone does not set the FIFO cost.
 
 ---
 

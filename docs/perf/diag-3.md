@@ -50,9 +50,14 @@ The roadmap's `39.4%` (`d3d12_draw_indexed_one`) and `14.9%` (`vp_record_cb`) fi
   - **Full target (`vertex` + `constants` + `record`):** **66.1%** of FIFO walk (`12.79 / 19.35 ms` raw; `~11.37 ms` scaled on this route; `~15.80 ms` scaled to the 23.9 ms manual reference).
   - **Conservative target (`vertex` + `constants` only):** **50.5%** of FIFO walk (`9.77 / 19.35 ms` raw). Even this conservative share (and after accounting for per-scope QPC skew) justifies Phase 2.
 - **Resulting FIFO walk with `N = 3` workers (`DRAWPREP_THREADS=3`, allowing ~15% snapshot/merge overhead):**
-  - **Automated sweep (17.2 ms uninstrumented):** `5.8 ms` sequential + `11.4 ms / 3 * 1.15 ≈ 4.4 ms` parallel = **~10.2 ms/frame** (below the 12 ms target).
-  - **Phase 0 dense-street reference (23.9 ms uninstrumented):** `8.1 ms` sequential + `15.8 ms / 3 * 1.15 ≈ 6.1 ms` parallel = **~14.2 ms/frame** (or **~12.6 ms** at `N = 4`).
+  - **Full-share case (66.1% parallelizable):**
+    - **Scripted route (17.2 ms uninstrumented):** `5.8 ms` sequential + `11.4 / 3 × 1.15 ≈ 4.4 ms` parallel = **~10.2 ms/frame** (below the 12 ms target).
+    - **Manual reference (23.9 ms uninstrumented):** `8.1 ms` sequential + `15.8 / 3 × 1.15 ≈ 6.1 ms` parallel = **~14.2 ms/frame** (or **~12.6 ms** at `N = 4`).
+  - **Conservative case (50.5% parallelizable, `vertex + constants` only):**
+    - **Scripted route (17.2 ms uninstrumented):** `8.5 ms` sequential + `8.7 / 3 × 1.15 ≈ 3.3 ms` parallel = **~11.8 ms/frame**.
+    - **Manual reference (23.9 ms uninstrumented):** `11.8 ms` sequential + `12.1 / 3 × 1.15 ≈ 4.6 ms` parallel = **~16.4 ms/frame**.
+  - The conservative manual case misses `PERF_PLAN.md`'s `< 12 ms` target, but at `~16.4 ms` it is still well below the `~23 ms` main path — the FIFO wall still goes away, so the Phase 2 decision stands.
 - **Effect on fence wait and FPS:**
-  - Removes virtually all of the observed `1.54–1.95 ms` (automated) / `2.0 ms` (Phase 0 ref) main-thread fence wait, giving up to **~+8% standalone FPS** (above the ±3.5% Phase 0 noise margin: 39.7 → ~43 FPS on Phase 0 ref; 53.6 → ~58 FPS here).
-  - More importantly, dropping FIFO walk from 23.9 ms to ~12–14 ms **removes the FIFO wall** so Phase 4 main-path gains can actually show up in FPS.
+  - Removes virtually all of the observed `1.54–1.95 ms` (scripted route) / `2.0 ms` (manual reference) main-thread fence wait, giving up to **~+8% standalone FPS on the manual reference** (and **~+9% on the scripted route**, above the noise margin: 39.7 → ~43 FPS on manual reference; 53.6 → ~58 FPS on scripted route).
+  - More importantly, dropping FIFO walk from 23.9 ms to ~14.2–16.4 ms **removes the FIFO wall** so Phase 4 main-path gains can actually show up in FPS.
 - **Decision:** **Proceed with Phase 2 (parallel draw prep).**
