@@ -52,6 +52,8 @@ typedef struct {
     uint64_t draws;
     uint64_t min_batch_draws;
     uint64_t b1, b2_7, b8_15, b16_63, b64p;
+    uint64_t dw1, dw2_7, dw8_15, dw16_63, dw64p; /* draw-weighted histogram */
+    uint64_t dr_cause[DP_DR_COUNT];
     uint64_t snap_bytes;
     uint64_t full_cb;
     uint64_t snap_ticks;
@@ -234,6 +236,8 @@ static void dp_flush_stats(int next_phase)
         fprintf(stderr,
                 "[DRAWPREP_MT] phase=%d frames=%llu drains=%llu draws=%llu min_batch_draws=%llu "
                 "b1=%llu b2_7=%llu b8_15=%llu b16_63=%llu b64p=%llu median=%u "
+                "dw1=%llu dw2_7=%llu dw8_15=%llu dw16_63=%llu dw64p=%llu "
+                "dr_sync=%llu dr_merge=%llu dr_arrays=%llu dr_clear=%llu dr_split=%llu dr_cap=%llu dr_phase=%llu dr_other=%llu "
                 "snap_bytes=%llu full_cb=%llu snap_ms=%.6f "
                 "fb_imm=%llu fb_prim=%llu fb_vf=%llu fb_merge=%llu fb_cap=%llu fb_inact=%llu fb_arrays=%llu\n",
                 s_st.phase,
@@ -247,6 +251,19 @@ static void dp_flush_stats(int next_phase)
                 (unsigned long long)s_st.b16_63,
                 (unsigned long long)s_st.b64p,
                 med,
+                (unsigned long long)s_st.dw1,
+                (unsigned long long)s_st.dw2_7,
+                (unsigned long long)s_st.dw8_15,
+                (unsigned long long)s_st.dw16_63,
+                (unsigned long long)s_st.dw64p,
+                (unsigned long long)s_st.dr_cause[DP_DR_SYNC],
+                (unsigned long long)s_st.dr_cause[DP_DR_MERGE],
+                (unsigned long long)s_st.dr_cause[DP_DR_ARRAYS],
+                (unsigned long long)s_st.dr_cause[DP_DR_CLEAR],
+                (unsigned long long)s_st.dr_cause[DP_DR_SPLIT],
+                (unsigned long long)s_st.dr_cause[DP_DR_CAP],
+                (unsigned long long)s_st.dr_cause[DP_DR_PHASE],
+                (unsigned long long)s_st.dr_cause[DP_DR_OTHER],
                 (unsigned long long)s_st.snap_bytes,
                 (unsigned long long)s_st.full_cb,
                 snap_ms,
@@ -262,7 +279,7 @@ static void dp_flush_stats(int next_phase)
     s_st.phase = next_phase;
 }
 
-void rsx_drawprep_drain(void)
+void rsx_drawprep_drain_ex(int cause)
 {
     if (s_in_drain || !s_nsnaps) return;
 
@@ -278,12 +295,13 @@ void rsx_drawprep_drain(void)
 
     s_st.drains++;
     s_st.draws += nrec;
+    if (cause >= 0 && cause < DP_DR_COUNT) s_st.dr_cause[cause]++;
     if (nrec >= (uint32_t)s_dp_min_batch) s_st.min_batch_draws += nrec;
-    if (nrec == 1u)       s_st.b1++;
-    else if (nrec <= 7u)  s_st.b2_7++;
-    else if (nrec <= 15u) s_st.b8_15++;
-    else if (nrec <= 63u) s_st.b16_63++;
-    else                  s_st.b64p++;
+    if (nrec == 1u)       { s_st.b1++;     s_st.dw1     += nrec; }
+    else if (nrec <= 7u)  { s_st.b2_7++;   s_st.dw2_7   += nrec; }
+    else if (nrec <= 15u) { s_st.b8_15++;  s_st.dw8_15  += nrec; }
+    else if (nrec <= 63u) { s_st.b16_63++; s_st.dw16_63 += nrec; }
+    else                  { s_st.b64p++;   s_st.dw64p   += nrec; }
     s_st.exact_hist[nrec < DP_MED_MAX ? nrec : DP_MED_MAX]++;
 
     /* Step 2b: execute all snapshots in order on the FIFO thread. */

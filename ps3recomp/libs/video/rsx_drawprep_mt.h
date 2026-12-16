@@ -142,6 +142,18 @@ enum DrawPrepFallback {
     DP_FB_COUNT
 };
 
+enum DrawPrepDrainCause {
+    DP_DR_SYNC = 0,     /* rsx_vtx_sync (semaphore / 2D / render_frame / VB rewind) */
+    DP_DR_MERGE,        /* BEGIN/END continuation fallback */
+    DP_DR_ARRAYS,       /* d3d12_draw_arrays */
+    DP_DR_CLEAR,        /* d3d12_clear_inner */
+    DP_DR_SPLIT,        /* frame_split_check */
+    DP_DR_CAP,          /* snapshot / const_arena / IB / draw_count capacity */
+    DP_DR_PHASE,        /* A/B phase switch (DRAWPREP_MT_PHASE) */
+    DP_DR_OTHER,        /* other fallback (imm, non-tri prim, !vf_ok, end_frame) */
+    DP_DR_COUNT
+};
+
 /* Lifecycle & ring management (called from rsx_d3d12_backend.c on FIFO thread). */
 void rsx_drawprep_register(DrawPrepExecFn exec_fn, DrawPrepCheckFn check_fn);
 void rsx_drawprep_note_fallback(int reason);
@@ -151,7 +163,8 @@ uint32_t rsx_drawprep_intern_vfplan(const DrawPrepVFPlan* plan);
 float* rsx_drawprep_alloc_consts(uint32_t nfloats, uint32_t* out_off);
 DrawPrepSnap* rsx_drawprep_push_begin(void);
 void rsx_drawprep_push_commit(uint64_t emit_qpc_ticks, uint32_t extra_bytes, int full_cb, int merged);
-void rsx_drawprep_drain(void);
+void rsx_drawprep_drain_ex(int cause);
+static inline void rsx_drawprep_drain(void) { rsx_drawprep_drain_ex(DP_DR_OTHER); }
 void rsx_drawprep_end_frame(void);
 
 /* CHECK shadow record storage (owned by rsx_drawprep_mt.c). */

@@ -12211,7 +12211,7 @@ static void frame_split_check(void)
     if (n < cap && s_d3d.merge_prev_draw) return;   /* let a BEGIN/END triangle stream finish merging */
     if (!s_d3d.initialized) return;
     if (!frame_split_on()) { if (n >= s_max_draws) s_capfull_win++; return; }
-    rsx_drawprep_drain();
+    rsx_drawprep_drain_ex(DP_DR_SPLIT);
     int disp = recs_have_display();   /* v219l */
     s_split_recs += n; s_split_disp |= disp; s_split_n++; s_split_win++;
     if (s_split_n <= 20 || (s_split_n % 500) == 0) {
@@ -12412,7 +12412,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 }
 static void d3d12_clear_inner(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 {
-    rsx_drawprep_drain();
+    rsx_drawprep_drain_ex(DP_DR_CLEAR);
     (void)ud;
     (void)flags;
     (void)depth;
@@ -13232,7 +13232,7 @@ static u32 va_min(void)
 static void vcw_drain(void);   /* v192 VC_ASYNC, defined with the VCACHE code */
 void rsx_vtx_sync(void)
 {
-    rsx_drawprep_drain();
+    rsx_drawprep_drain_ex(DP_DR_SYNC);
     s_ww_epoch++;   /* v219 VC_WW: labels / references / 2D + transfer methods (our own guest writes) */
     vcw_drain();   /* v192: the VCACHE worker's queued lookups/conversions land first (same guarantee) */
     if (s_va_n <= 0) return;
@@ -14017,7 +14017,7 @@ static u32 phase_fix_prepare(u32 first, const char* path);   /* v172, below */
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
     RSX_FIFO_SCOPE(FIFO_OTHER);
-    rsx_drawprep_drain();
+    rsx_drawprep_drain_ex(DP_DR_ARRAYS);
     if (rsx_drawprep_active()) rsx_drawprep_note_fallback(DP_FB_ARRAYS);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
@@ -16305,34 +16305,34 @@ static void dp_check_snap(const DrawPrepSnap* snap, uint32_t snap_idx)
 static int dp_try_enqueue_indexed(u32 primitive, u32 first, u32 count)
 {
     if (!rsx_drawprep_active()) {
-        if (rsx_drawprep_pending()) rsx_drawprep_drain();
+        if (rsx_drawprep_pending()) rsx_drawprep_drain_ex(DP_DR_PHASE);
         if (rsx_drawprep_enabled()) rsx_drawprep_note_fallback(DP_FB_INACTIVE);
         return 0;
     }
     const rsx_state* st = s_d3d.current_rsx_state;
     const int par = s_d3d.vp_parity;
     if (!st || st->imm_active || !st->vertex_attribs[0].enabled || !vtx_indexed_on() || !vib_ready(par)) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_OTHER);
         rsx_drawprep_note_fallback(DP_FB_IMM);
         return 0;
     }
     if (primitive != RSX_PRIMITIVE_TRIANGLES &&
         primitive != RSX_PRIMITIVE_TRIANGLE_STRIP &&
         primitive != RSX_PRIMITIVE_TRIANGLE_FAN) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_OTHER);
         rsx_drawprep_note_fallback(DP_FB_PRIM);
         return 0;
     }
     const u32 nout = vp_expanded(primitive, count);
     if (!nout || (u64)s_ib_off + (u64)nout * 4u > VIB_BYTES) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_CAP);
         rsx_drawprep_note_fallback(DP_FB_CAP);
         return 0;
     }
     vp_pack_begin(st);
     vf_plan(st);
     if (!s_vf_ok) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_OTHER);
         rsx_drawprep_note_fallback(DP_FB_VF);
         return 0;
     }
@@ -16347,13 +16347,13 @@ static int dp_try_enqueue_indexed(u32 primitive, u32 first, u32 count)
 
     /* Route BEGIN/END continuations to the legacy path so vc_merge / want_merge / PHASE_FIX stay exact. */
     if (s_d3d.merge_prev_draw && s_d3d.merge_first_end == first) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_MERGE);
         rsx_drawprep_note_fallback(DP_FB_MERGE);
         return 0;
     }
     const int merge_cand = 0;
     if (!merge_cand && s_d3d.draw_count >= s_max_draws) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_CAP);
         rsx_drawprep_note_fallback(DP_FB_CAP);
         return 0;
     }
@@ -16405,7 +16405,7 @@ static int dp_try_enqueue_indexed(u32 primitive, u32 first, u32 count)
     }
 
     if (!rsx_drawprep_has_space(need_cfloats)) {
-        rsx_drawprep_drain();
+        rsx_drawprep_drain_ex(DP_DR_CAP);
         if (merge_cand) { rsx_drawprep_note_fallback(DP_FB_CAP); return 0; }
         if (!rsx_drawprep_has_space(need_cfloats)) { rsx_drawprep_note_fallback(DP_FB_CAP); return 0; }
     }

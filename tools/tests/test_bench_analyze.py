@@ -205,6 +205,8 @@ class BenchTest(unittest.TestCase):
         dp_line = (
             "[DRAWPREP_MT] phase=1 frames=100 drains=2000 draws=90000 min_batch_draws=72000 "
             "b1=200 b2_7=400 b8_15=300 b16_63=600 b64p=500 median=24 "
+            "dw1=200 dw2_7=1800 dw8_15=3000 dw16_63=20000 dw64p=65000 "
+            "dr_sync=500 dr_merge=800 dr_arrays=400 dr_clear=200 dr_split=0 dr_cap=0 dr_phase=50 dr_other=50 "
             "snap_bytes=104857600 full_cb=500 snap_ms=45.000000 "
             "fb_imm=100 fb_prim=200 fb_vf=0 fb_merge=300 fb_cap=0 fb_inact=0 fb_arrays=9400"
         )
@@ -214,6 +216,8 @@ class BenchTest(unittest.TestCase):
         self.assertIn("| DRAWPREP_MT queued share of active draws (%) | N/A | 90.00 |", report)
         self.assertIn("| DRAWPREP_MT median draws/drain | N/A | 24.00 |", report)
         self.assertIn("| DRAWPREP_MT draws in >= min_batch (%) | N/A | 80.00 |", report)
+        self.assertIn("| DRAWPREP_MT draw-weighted 64+ (%) | N/A | 72.22 |", report)
+        self.assertIn("| DRAWPREP_MT drains merge/frame | N/A | 8.00 |", report)
         self.assertIn("| DRAWPREP_MT snapshot KB/frame | N/A | 1024.00 |", report)
         self.assertIn("| DRAWPREP_MT full 8KB const copies/frame | N/A | 5.00 |", report)
         self.assertIn("| DRAWPREP_MT snapshot emit (ms/frame) | N/A | 0.45 |", report)
