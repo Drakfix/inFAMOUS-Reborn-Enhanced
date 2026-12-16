@@ -44,13 +44,17 @@ RFBOUND3 = re.compile(
     rf"\[RFBOUND3\].*?({NUMBER}) puts drained/frame,.*?inside the FIFO walk ({NUMBER}) ms"
     rf"(?: \| phase (\d+) frames (\d+) puts (\d+) walk_total_ms ({NUMBER}) draws (\d+))?"
 )
-DIAG_LINE = re.compile(r"^\[(TWDECOMP|FIFOPROF|TEXCHURN)\] ")
+DIAG_LINE = re.compile(r"^\[(TWDECOMP|FIFOPROF|TEXCHURN|DRAWPREP_MT)\] ")
 DIAG_FIELDS = {
     "TWDECOMP": {"frames", "wid", "exec", "pickup", "idle", "unknown", "total",
                  "classified", "other", "nonmain", "accounted"},
     "FIFOPROF": {"puts", "known", "method", "vertex", "constants", "texture", "pipeline", "record", "other"},
     "TEXCHURN": {"frames", "hashed", "changed", "unchanged", "fresh", "unused",
                  "checks", "valid", "potential", "stale_epoch"},
+    "DRAWPREP_MT": {"frames", "drains", "draws", "min_batch_draws",
+                    "b1", "b2_7", "b8_15", "b16_63", "b64p", "median",
+                    "snap_bytes", "full_cb", "snap_ms",
+                    "fb_imm", "fb_prim", "fb_vf", "fb_merge", "fb_cap", "fb_inact", "fb_arrays"},
 }
 FIFO_BUCKETS = ("method", "vertex", "constants", "texture", "pipeline", "record", "other")
 AUDIO = re.compile(
@@ -147,6 +151,33 @@ def record_diagnostics(output, phase, rows, rf, walk):
                 output.problems.append(f"Phase {phase} FIFOPROF self times differ from matched RFBOUND3 walk by more than 5%")
             if walk and walk["puts"] == n and outside_budget(item["known"], walk["ms"]):
                 output.problems.append(f"Phase {phase} FIFOPROF total differs from reported RFBOUND3 walk by more than 5%")
+        elif tool == "DRAWPREP_MT":
+            n = item["frames"]
+            d = item["drains"]
+            fb_active = sum(item[k] for k in ("fb_imm", "fb_prim", "fb_vf", "fb_merge", "fb_cap", "fb_arrays"))
+            output.add(tool, n, {
+                "drains": d,
+                "draws": item["draws"],
+                "active_total": item["draws"] + fb_active,
+                "queued_pct": 100.0 * item["draws"],
+                "min_batch_pct": 100.0 * item["min_batch_draws"],
+                "b1_pct": 100.0 * item["b1"],
+                "b2_7_pct": 100.0 * item["b2_7"],
+                "b8_15_pct": 100.0 * item["b8_15"],
+                "b16_63_pct": 100.0 * item["b16_63"],
+                "b64p_pct": 100.0 * item["b64p"],
+                "median_weighted": item["median"] * d,
+                "snap_kb": item["snap_bytes"] / 1024.0,
+                "full_cb": item["full_cb"],
+                "snap_ms": item["snap_ms"],
+                "fb_imm": item["fb_imm"],
+                "fb_prim": item["fb_prim"],
+                "fb_vf": item["fb_vf"],
+                "fb_merge": item["fb_merge"],
+                "fb_cap": item["fb_cap"],
+                "fb_inact": item["fb_inact"],
+                "fb_arrays": item["fb_arrays"],
+            })
         else:
             output.add(tool, item["frames"], {k: v for k, v in item.items() if k != "frames"})
             if (item["hashed"] != sum(item[k] for k in ("changed", "unchanged", "fresh", "unused"))
@@ -234,7 +265,8 @@ def read_capture(lines):
             capture.diagnostic_requested = True
         if match := DIAG_LINE.match(line):
             tool = match[1]
-            capture.diagnostic_requested = True
+            if tool in ("TWDECOMP", "FIFOPROF", "TEXCHURN"):
+                capture.diagnostic_requested = True
             fields = dict(re.findall(rf"(\w+)=({NUMBER})", line[match.end():]))
             if "phase" not in fields:
                 continue
@@ -415,6 +447,28 @@ def diagnostics_report(capture):
                    for key in (*FIFO_BUCKETS, "known"))
     metrics.extend((f"TEXCHURN {key}/frame", "TEXCHURN", key, "samples")
                    for key in ("hashed", "changed", "unchanged", "fresh", "unused", "valid", "potential", "stale_epoch"))
+    metrics.extend([
+        ("DRAWPREP_MT drains/frame", "DRAWPREP_MT", "drains", "samples"),
+        ("DRAWPREP_MT draws/frame", "DRAWPREP_MT", "draws", "samples"),
+        ("DRAWPREP_MT queued share of active draws (%)", "DRAWPREP_MT", "queued_pct", "active_total"),
+        ("DRAWPREP_MT median draws/drain", "DRAWPREP_MT", "median_weighted", "drains"),
+        ("DRAWPREP_MT draws in >= min_batch (%)", "DRAWPREP_MT", "min_batch_pct", "draws"),
+        ("DRAWPREP_MT hist 1 (%)", "DRAWPREP_MT", "b1_pct", "drains"),
+        ("DRAWPREP_MT hist 2-7 (%)", "DRAWPREP_MT", "b2_7_pct", "drains"),
+        ("DRAWPREP_MT hist 8-15 (%)", "DRAWPREP_MT", "b8_15_pct", "drains"),
+        ("DRAWPREP_MT hist 16-63 (%)", "DRAWPREP_MT", "b16_63_pct", "drains"),
+        ("DRAWPREP_MT hist 64+ (%)", "DRAWPREP_MT", "b64p_pct", "drains"),
+        ("DRAWPREP_MT snapshot KB/frame", "DRAWPREP_MT", "snap_kb", "samples"),
+        ("DRAWPREP_MT full 8KB const copies/frame", "DRAWPREP_MT", "full_cb", "samples"),
+        ("DRAWPREP_MT snapshot emit (ms/frame)", "DRAWPREP_MT", "snap_ms", "samples"),
+        ("DRAWPREP_MT fb imm/frame", "DRAWPREP_MT", "fb_imm", "samples"),
+        ("DRAWPREP_MT fb prim/frame", "DRAWPREP_MT", "fb_prim", "samples"),
+        ("DRAWPREP_MT fb !vf_ok/frame", "DRAWPREP_MT", "fb_vf", "samples"),
+        ("DRAWPREP_MT fb merge/frame", "DRAWPREP_MT", "fb_merge", "samples"),
+        ("DRAWPREP_MT fb cap/frame", "DRAWPREP_MT", "fb_cap", "samples"),
+        ("DRAWPREP_MT fb inactive/frame", "DRAWPREP_MT", "fb_inact", "samples"),
+        ("DRAWPREP_MT fb draw_arrays/frame", "DRAWPREP_MT", "fb_arrays", "samples"),
+    ])
     rows = []
     for label, group, key, divisor in metrics:
         values = [d.totals[group, key] / d.totals[group, divisor] if d.totals[group, divisor] else None

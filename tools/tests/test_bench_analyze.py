@@ -201,6 +201,25 @@ class BenchTest(unittest.TestCase):
         self.assertIn("FIFOPROF self times differ", report)
         self.assertIn("TEXCHURN checksum counts do not balance", report)
 
+    def test_drawprep_mt_telemetry_parses_without_requiring_phase1_diag(self):
+        dp_line = (
+            "[DRAWPREP_MT] phase=1 frames=100 drains=2000 draws=90000 min_batch_draws=72000 "
+            "b1=200 b2_7=400 b8_15=300 b16_63=600 b64p=500 median=24 "
+            "snap_bytes=104857600 full_cb=500 snap_ms=45.000000 "
+            "fb_imm=100 fb_prim=200 fb_vf=0 fb_merge=300 fb_cap=0 fb_inact=0 fb_arrays=9400"
+        )
+        report, verdict = bench.render(bench.read_capture([*self.lines, dp_line]))
+        self.assertTrue(verdict)
+        self.assertIn("| DRAWPREP_MT drains/frame | N/A | 20.00 |", report)
+        self.assertIn("| DRAWPREP_MT queued share of active draws (%) | N/A | 90.00 |", report)
+        self.assertIn("| DRAWPREP_MT median draws/drain | N/A | 24.00 |", report)
+        self.assertIn("| DRAWPREP_MT draws in >= min_batch (%) | N/A | 80.00 |", report)
+        self.assertIn("| DRAWPREP_MT snapshot KB/frame | N/A | 1024.00 |", report)
+        self.assertIn("| DRAWPREP_MT full 8KB const copies/frame | N/A | 5.00 |", report)
+        self.assertIn("| DRAWPREP_MT snapshot emit (ms/frame) | N/A | 0.45 |", report)
+        self.assertIn("| DRAWPREP_MT fb draw_arrays/frame | N/A | 94.00 |", report)
+        self.assertNotIn("Diagnostic accounting: FAILED", report)
+
 
 if __name__ == "__main__":
     unittest.main()

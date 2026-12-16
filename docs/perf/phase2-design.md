@@ -147,7 +147,7 @@ Per `PERF_PLAN.md` Rules 2 and 9:
 - **New files** (keeping `rsx_d3d12_backend.c` mergeable with upstream):
   - `ps3recomp/libs/video/rsx_drawprep_mt.h` — public structs (`DrawPrepSnap`, `DrawPrepVFPlan`, `DrawPrepWorkerCtx`), env-var gates, and entry points (`rsx_drawprep_init`, `rsx_drawprep_enqueue`, `rsx_drawprep_drain`, `rsx_drawprep_active`).
   - `ps3recomp/libs/video/rsx_drawprep_mt.c` — snapshot ring, constant arena, worker pool, chunk scheduler, contention timing, and `DRAWPREP_MT_CHECK` comparator.
-  - Minimal hooks in `rsx_d3d12_backend.c` (at `d3d12_draw_indexed_one`, `rsx_vtx_sync`, `render_frame`, and fallback boundaries) exposing only the small helper callbacks needed by `rsx_drawprep_mt.c`.
+  - Minimal hooks in `rsx_d3d12_backend.c` (at `d3d12_draw_indexed_one`, `rsx_vtx_sync`, `render_frame`, and fallback boundaries) exposing only the small helper callbacks needed by `rsx_drawprep_mt.c`. Note: `dp_exec_snap` keeps a parallel-ready copy of the indexed vertex/record path (so it reads only from `DrawPrepSnap` rather than live `rsx_state`); the legacy-oracle `DRAWPREP_MT_CHECK=1` (`legacy_fill_draw_record` + `vp_record_fpcb_core` + guest vertex/FP-ucode hashing) locks both paths together so any drift is caught immediately.
 - **Env vars (all default OFF in C):**
   - `DRAWPREP_MT=0|1` (default `0`): master enable.
   - `DRAWPREP_MT_PHASE=0|1` (default unset = all phases when `DRAWPREP_MT=1`): enables only when `(g_ab_phase & 1) == phase` for in-run A/B.

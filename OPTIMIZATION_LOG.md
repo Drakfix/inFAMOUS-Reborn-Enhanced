@@ -172,4 +172,25 @@ Both captures lasted 267 seconds, reported VSync and both frame caps off at star
 - **D3 (`docs/perf/diag-3.md`):** FIFO self-time (`19.35 ms/put` raw, `other` = 6.1%, scaled to `17.2 ms` uninstrumented): **66.1% candidate parallelizable** (`vertex` 35.7% + `constants` 14.8% + `record` 15.6%; `50.5%` conservative without `record`) and **33.9% sequential** (`method` 22.1% + `other` 6.1% + `pipeline` 3.6% + `texture` 2.1%). `vertex` touches shared state (`vc_lookup` cache + upload buffer; see `PERF_PLAN.md` §5.2), and per-scope QPC cost may overstate small-scope categories. **Decision:** Proceed with **Phase 2 (parallel draw prep)**; even the 50.5% conservative share justifies it.
 - **D4 (`docs/perf/diag-4.md`):** Separate single-run scripted sessions: `LOD 1.0` = 8,459 draws / 14.39 ms FIFO / 6.67 ms rf exec / 59.55 FPS (16.1% FIFO-walk); `LOD 1.25` = 8,694 draws / 14.95 ms FIFO / 7.17 ms rf exec / 58.62 FPS (24.9% FIFO-walk); `LOD 1.5` = 9,381 draws / 17.34 ms FIFO / 8.94 ms rf exec / 53.56 FPS (52.5% FIFO-walk). `1.0` vs. `1.25` (`0.93 FPS`) is within session-to-session noise; `1.25 -> 1.5` (`-5.06 FPS`) is clearly real. Slopes: **~3.20 ms / 1k draws FIFO walk**, **~2.46 ms / 1k draws rf exec**, **~0.05 ms / 1k draws task-wait**.
 - Full decision table recorded in `docs/perf/phase1-decisions.md` (awaiting user approval before Phase 2).
+- **Observation (legacy `fp_uh` hash families):** In `rsx_d3d12_backend.c` (`vp_record_fpcb_core`), an FP-memo miss sets `dr->fp_uh` from `fpsnap_get` (FNV-1a hash from `fp_scan`), whereas a memo hit sets `dr->fp_uh` from `fp_memo_match` (a different 64-bit hash `mh`). Because `fp_uh` is used as a cache key (`lod_sky_apply` / PSO lookup), a memo miss can cause an extra cache miss downstream. Recorded for later; not changed in Phase 2.
+
+---
+
+## 9. Phase 2 — Parallel Draw Prep (`perf/2-drawprep-mt`, 2026-12-15)
+
+### Step 2b — Single-thread walk split (`DRAWPREP_THREADS=0`)
+
+- **Design:** `docs/perf/phase2-design.md` (`89e99c9`, addendum `f3b011f`). Implemented snapshot → prep → record on the FIFO thread in `ps3recomp/libs/video/rsx_drawprep_mt.{h,c}` with minimal hooks in `rsx_d3d12_backend.c`, plus `[DRAWPREP_MT]` parsing and unit tests in `tools/bench_analyze.py` (14/14 tests pass). All gates (`DRAWPREP_MT`, `DRAWPREP_MT_PHASE`, `DRAWPREP_THREADS`, `DRAWPREP_MT_CHECK`) default OFF in C.
+- **CHECK (`20261215-203204-5dfux4q1.zip`, scripted `--lod 1.5`, 304 s, `DRAWPREP_MT_CHECK=1`):** **0 mismatches** across all 10 oracle checks (`r1`–`r10`: slot/count invariants, `vp_cb` `b0` bytes, guest index drift, `D3D12DrawRecord` legacy oracle + `fp_uc` bytes, guest FP-ucode drift, expanded vertex stream readback through IB+VB/`s_dp_vc_shadow`, and `vp_fpcb` `b1` bytes).
+- **Scripted A/B (`20261215-203910-oqumvub9.zip`, 2 runs, 38 pairs, `DRAWPREP_MT=1 DRAWPREP_THREADS=0 DRAWPREP_MT_PHASE=1 DRAWPREP_MT_CHECK=0`):**
+  - **Mean FPS:** `53.75` OFF vs `52.70` ON (**-1.118 FPS / -2.08% paired, 95% CI [-2.594, +0.357] FPS**, within noise).
+  - **Frame p50 / p99:** `17.88 / 30.95 ms` OFF vs `18.20 / 31.05 ms` ON (`p99 +0.10 ms`); **Frames > 50 ms:** `11` vs `11`.
+  - **FIFO walk (`RFBOUND3`):** Run 1 (1.00 puts/frame) `16.58 -> 17.28 ms` (**+0.70 ms** net split overhead); pooled `17.43 -> 18.03 ms` (+0.60 ms).
+  - **Audio / CHECK:** Audio within tolerance (`0` underrun pads); `0` CHECK mismatches.
+- **Step 2c Go/No-Go Telemetry (`[DRAWPREP_MT]`, pooled Phase 1):**
+  - **Queued share of active draws:** **98.87%** (`9,625.55` queued draws/frame; `71.74` `fb_merge`, `38.21` `fb_arrays`, `0.00` other fallbacks).
+  - **Drains/frame:** **65.40**; **median draws/drain:** **38.07** (threshold ≥ 16 -> **GO**); **draws in batches ≥ 8:** **99.48%** (threshold ≥ 60% -> **GO**).
+  - **Histogram:** `1`: 15.80%, `2–7`: 17.98%, `8–15`: 7.39%, `16–63`: 16.67%, `64+`: **42.15%**.
+  - **Snapshot cost:** **16,559 KB/frame**, **0.00** full 8 KB constant copies/frame, **2.41 ms/frame** snapshot emit time (interning `cur_texs[16]` per §7.5 is a strong candidate in Step 2c to trim sequential snapshot copy cost).
+
 
