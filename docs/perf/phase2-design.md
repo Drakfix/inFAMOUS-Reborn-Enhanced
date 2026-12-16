@@ -169,3 +169,41 @@ Using the restated realistic parallel share (**~60%**, bounded by the **50.5%** 
 
 - **Standalone FPS ceiling:** Removing the `1.54–1.95 ms` (scripted) / `2.0 ms` (manual) main-thread fence wait caps Phase 2's standalone FPS gain at **~+8% manual** (~39.7 → ~43 FPS) and **~+9% scripted** (~53.6 → ~58.5 FPS), after which the main path (`~23 ms` manual / `~16.5–17.1 ms` scripted) becomes the limit. The primary payoff is breaking the 23.9 ms FIFO wall so Phase 4 main-path work can compound.
 - **Contention budget (`PERF_PLAN.md` §5.2):** Total worker wait + drain-merge + lock/cache contention must stay **< 1.0 ms/frame** (instrumented via `[DRAWPREP_MT]` telemetry every 600 frames when `PS3_TELEM=1`). If contention exceeds `1.0 ms/frame`, redesign before tuning.
+
+---
+
+## 7. Drain Cost, Thread Budget & Step 2b Go/No-Go Addendum
+
+### 7.1 Worker Reuse & Thread Budget (Zero Net New Threads)
+The process already runs **13 SPURS lanes, 3 `TEXCS` workers, 3 `VTX_ASYNC` workers, 1 render thread, 1 FIFO thread, 1 main thread, and 1 audio thread** (23 hot threads on an 8C/16T CPU). Adding 3 more spinning workers risks starving the main path (half of the balanced pipeline).
+
+Instead of spawning a separate pool, Step 2c will **reuse/replace the existing `VTX_ASYNC=3` worker pool** (`rsx_d3d12_backend.c:13093–13222`):
+- **Thread count:** **Before:** 3 `VTX_ASYNC` workers (+ 20 other hot threads = 23). **After:** 3 shared `VTX_ASYNC`/`DRAWPREP_MT` workers (**+0 net new threads**; when `DRAWPREP_MT=1` and `DRAWPREP_THREADS > 0`, draw-prep workers convert vertices inline on misses rather than re-queuing to `VTX_ASYNC`).
+- **Wake & spin strategy:** Follows `va_thread` (`:13135–13151`) and `VTX_ASYNC_LEAN` (`:13093–13134`), which already survives ~290 `rsx_vtx_sync()` drains/frame cleanly (unlike `VC_ASYNC`'s single sleeping worker):
+  - Workers claim work via an atomic chunk cursor, chain-wake sleeping peers only when more chunks remain (`SetEvent`), spin for a short lean window (`~200` `YieldProcessor()` pauses, tunable) before `WaitForSingleObject(..., 2)`, and the **FIFO thread actively helps execute remaining chunks** inside `drawprep_drain()` (same pattern as `rsx_vtx_sync():13195`).
+  - Batches smaller than `DRAWPREP_MIN_BATCH` (default `8`) execute inline on the FIFO thread with zero worker wake-up.
+
+### 7.2 Step 2b Telemetry (`[DRAWPREP_MT]`)
+Printed every 600 frames when `PS3_TELEM=1`, tagged by A/B phase (`phase=0|1`), and parsed by `tools/bench_analyze.py`:
+- **drains/frame** (`rsx_vtx_sync` + fallback drains);
+- **draws-per-drain histogram** (`1`, `2–7`, `8–15`, `16–63`, `64+`) and **median draws/drain**;
+- **share of draws in batches ≥ `DRAWPREP_MIN_BATCH`** (%);
+- **snapshot bytes/frame** (`DrawPrepSnap` + `DrawPrepVFPlan` + `const_arena`);
+- **full 8 KB constant copies/frame** (frequency of `crel || !cruns_ok` fallback);
+- **FIFO-thread ms/frame spent on snapshot emission** (QPC-timed);
+- *(Step 2c adds:)* worker wait/merge contention ms/frame and duplicate-miss conversions/frame.
+
+### 7.3 Go/No-Go Rule for Step 2c
+Decided directly from the Step 2b `[DRAWPREP_MT]` counters before writing worker-pool code:
+- **Stop and report before 2c** if **median draws/drain < 16** OR **the share of draws in batches ≥ `DRAWPREP_MIN_BATCH` is < 60%**.
+- If triggered, propose an adjusted strategy (for example, only dispatching workers on epochs above a size threshold, or identifying which sync sites split the main geometry pass).
+
+### 7.4 Duplicate Misses Within a Batch
+Two draws in the same parallel batch can miss `VCACHE` on identical vertex data (where draw 2 would have hit draw 1's insert serially). Both workers convert into their private upload slices and enqueue a `VcMissItem`. During the ordered merge in `drawprep_drain()`:
+- Before calling `vc_alloc()` / `vc_ht_insert()`, the FIFO thread **re-probes `vc_find(item.key)`**.
+- If an earlier draw in the same batch already inserted `item.key`, the merge **deduplicates by key**: it discards the duplicate `VcCopy`, reuses the existing cache slot, and fills draw 2's `ib[]` against that slot.
+- Duplicate conversions are counted in `[DRAWPREP_MT]` telemetry (`dup_miss`) so their cost is visible.
+
+### 7.5 Snapshot Trimming (`cur_texs` Interning)
+`cur_texs[16]` accounts for 708 B of the 1,024 B `DrawPrepSnap`. If Step 2b's `snapshot bytes/frame` and `snapshot emission ms/frame` show measurable copy overhead, we can intern `cur_texs[16]` into a per-frame table indexed by `s_cur_tex_gen` (just like `vf_plan`), shrinking `DrawPrepSnap` from ~1,024 B to **~320 B**. Decide after measuring the Step 2b counters.
+
