@@ -13,6 +13,9 @@ extern "C" {
 #define DRAWPREP_CONST_FLOATS   (4u * 1024u * 1024u) /* 16 MB float arena */
 #define DRAWPREP_TEX_UNITS      16u
 #define DRAWPREP_MAX_CRUNS      32u
+#define DRAWPREP_MAX_WORKERS    3u
+#define DRAWPREP_MAX_SLOTS      4u   /* 0..2 = VTX_ASYNC workers, 3 = FIFO helper */
+#define DRAWPREP_CHUNK_SIZE     16u
 
 typedef struct {
     uint8_t mode;
@@ -121,6 +124,16 @@ typedef void (*DrawPrepExecFn)(const DrawPrepSnap* snap,
                                const DrawPrepVFPlan* plan,
                                const float* const_arena);
 
+typedef void (*DrawPrepWorkerExecFn)(int worker_slot,
+                                     uint32_t snap_idx,
+                                     const DrawPrepSnap* snap,
+                                     const DrawPrepVFPlan* plan,
+                                     const float* const_arena);
+
+typedef void (*DrawPrepBeginBatchFn)(void);
+typedef void (*DrawPrepMergeFn)(uint32_t nsnaps, uint64_t* out_dup_miss);
+typedef void (*DrawPrepWakeFn)(int nwant);
+
 typedef void (*DrawPrepCheckFn)(const DrawPrepSnap* snap,
                                 uint32_t snap_idx);
 
@@ -156,13 +169,24 @@ enum DrawPrepDrainCause {
 
 /* Lifecycle & ring management (called from rsx_d3d12_backend.c on FIFO thread). */
 void rsx_drawprep_register(DrawPrepExecFn exec_fn, DrawPrepCheckFn check_fn);
+void rsx_drawprep_register_mt(DrawPrepWorkerExecFn worker_exec_fn,
+                              DrawPrepBeginBatchFn begin_batch_fn,
+                              DrawPrepMergeFn merge_fn,
+                              DrawPrepWakeFn wake_fn);
 void rsx_drawprep_note_fallback(int reason);
+
+/* Worker pool entry points (called from existing VTX_ASYNC va_thread workers). */
+int  rsx_drawprep_has_work(void);
+int  rsx_drawprep_worker_take(int worker_slot);
+void rsx_drawprep_note_worker_spin(int worker_slot, uint64_t ticks);
 uint32_t rsx_drawprep_pending(void);
 int rsx_drawprep_has_space(uint32_t need_const_floats);
 uint32_t rsx_drawprep_intern_vfplan(const DrawPrepVFPlan* plan);
 float* rsx_drawprep_alloc_consts(uint32_t nfloats, uint32_t* out_off);
 DrawPrepSnap* rsx_drawprep_push_begin(void);
 void rsx_drawprep_push_commit(uint64_t emit_qpc_ticks, uint32_t extra_bytes, int full_cb, int merged);
+const DrawPrepSnap* rsx_drawprep_snap_at(uint32_t idx);
+const DrawPrepVFPlan* rsx_drawprep_plan_at(uint32_t idx);
 void rsx_drawprep_drain_ex(int cause);
 static inline void rsx_drawprep_drain(void) { rsx_drawprep_drain_ex(DP_DR_OTHER); }
 void rsx_drawprep_end_frame(void);

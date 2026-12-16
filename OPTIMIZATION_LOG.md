@@ -193,4 +193,22 @@ Both captures lasted 267 seconds, reported VSync and both frame caps off at star
   - **Histogram:** `1`: 15.80%, `2–7`: 17.98%, `8–15`: 7.39%, `16–63`: 16.67%, `64+`: **42.15%**.
   - **Snapshot cost:** **16,559 KB/frame**, **0.00** full 8 KB constant copies/frame, **2.41 ms/frame** snapshot emit time (interning `cur_texs[16]` per §7.5 is a strong candidate in Step 2c to trim sequential snapshot copy cost).
 
+### Step 2c — Parallel draw prep worker pool (`DRAWPREP_THREADS=3`, +0 net new threads)
+
+- **Implementation:** Reused the existing `VTX_ASYNC` worker pool (`va_thread`, 3 workers, **23 -> 23 total threads / +0 net new threads**) in `ps3recomp/libs/video/rsx_drawprep_mt.{h,c}` and `ps3recomp/libs/video/rsx_d3d12_backend.c`. Streaming 16-snapshot chunk dispatch overlaps worker prep with FIFO walk; workers run lock-free read-mostly vertex (`DRW`/`VCACHE`/`VC_FASTKEY` hits + per-worker CPU staging on misses), vertex CB (`b0`), and fragment CB (`b1` via `FPR_FAST` or read-only `fp_memo_match` + `s_fpsc` lookup with per-worker `FPCB_STAGE` dedup). Ordered 4-way drain merge on the FIFO thread deduplicates vertex cache misses by key (`dup_miss`), runs FP misses in order, and binds sampler tables (`dp_samp_table_for_draw`) post-drain so workers never touch D3D12 objects. Added drain-cause counters, draw-weighted histogram (`ae8d562`), and contention telemetry (`drain_wait_ms`, `merge_ms`, `worker_busy_ms`, `worker_spin_ms`, `dup_miss`) to `[DRAWPREP_MT]` and `tools/bench_analyze.py` (14/14 unit tests pass). All gates still default OFF in C.
+- **CHECK (`20261215-214007-r45_j08x.zip`, scripted `--lod 1.5`, 306 s, `DRAWPREP_MT=1 DRAWPREP_THREADS=3 DRAWPREP_MT_CHECK=1`):** **0 mismatches** across all 39 active phases (~5M draws) and all 10 oracle checks (`r1`–`r10`); confirmed 3 `vertex worker` threads (+0 net new threads).
+- **Scripted A/B (`20261215-214543-8z9fjo04.zip`, 2 runs, 38 pairs, `DRAWPREP_MT=1 DRAWPREP_THREADS=3 DRAWPREP_MT_PHASE=1 DRAWPREP_MT_CHECK=0`):**
+  - **Verdict:** **PASS**
+  - **Mean FPS:** `56.97` OFF vs `57.84` ON (**+0.831 FPS / +1.46% paired, 95% CI [+0.072, +1.591] FPS**, SD `2.292` FPS).
+  - **Frame p50 / p99:** `17.29 / 25.39 ms` OFF vs `17.01 / 25.22 ms` ON (`p50 -0.28 ms`, `p99 -0.17 ms`); **Frames > 50 ms:** `7` vs `7` (`+0`).
+  - **FIFO walk (`RFBOUND3`):** Run 1 (clean 1.00 put/frame) **`15.58 -> 11.05 ms` (-4.53 ms, -29.1%)** at `8,794 -> 9,083` draws/frame; Run 2 Phase 1 **`11.17 ms`** (Phase 0 had startup non-world puts).
+  - **Bottleneck shift:** **FIFO-walk-bound frames dropped `4,276 -> 85` (-98.0%, from 33.1% to 0.65%)**; **RFBOUND Fence wait dropped `0.74 -> 0.03 ms` (-0.71 ms)**; **Main-bound frames rose `8,619 -> 13,058` (99.3%)**. Scripted-route FPS is now capped by the ~17.3 ms main path; denser manual-route scenes (FIFO-walk >50% at 22–26 ms) should see the full ~4.5 ms FIFO-walk reduction in Step 2d.
+  - **SPURS / Thread health:** `tw(all)` `7.34 -> 7.53 ms` (**+0.19 ms**, within `+0.30 ms` cap); **23 -> 23 threads (+0 net new)**.
+  - **Audio / CHECK:** Audio **within tolerance** (`0 -> 0` underrun pads, late holes `52 -> 11` / `-13.04/min`, give-ups `5 -> 0` / `-1.56/min`, blocks/s `187.31 -> 187.51`); **0 CHECK mismatches**.
+- **Step 2c Contention & Drain Telemetry (`[DRAWPREP_MT]`, pooled Phase 1):**
+  - **Queued share:** **99.02%** (`8,993` draws/frame); **drains/frame:** **51.44** (`dr_merge=41.47`, `dr_clear=6.06`, `dr_arrays=3.90`, `dr_sync=0.00`, `dr_split=0.00`, `dr_cap=0.00`, `dr_other=0.00`).
+  - **Batch sizing:** median **64.67** draws/drain; **draw-weighted 64+ = 95.92%** (`dw1=0.07%`, `dw2_7=0.31%`, `dw8_15=0.34%`, `dw16_63=3.36%`).
+  - **Costs:** `snap_ms = 2.39 ms/frame` (`15,401 KB/frame`, `full_cb = 0.00`), `drain_wait_ms = 0.25 ms/frame`, `merge_ms = 1.34 ms/frame` (total wait+merge `1.59 ms/frame`, mostly post-drain `dp_samp_table_for_draw` across ~9k draws + FP misses), `worker_busy_ms = 6.54 ms/frame` (~2.18 ms/worker), `worker_spin_ms = 2.59 ms/frame`, `dup_miss = 3.27/frame`.
+
+
 

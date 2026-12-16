@@ -28,8 +28,12 @@ static int s_dp_threads = -1;
 static int s_dp_check = -1;
 static int s_dp_min_batch = -1;
 
-static DrawPrepExecFn  s_exec_fn = NULL;
-static DrawPrepCheckFn s_check_fn = NULL;
+static DrawPrepExecFn       s_exec_fn = NULL;
+static DrawPrepCheckFn      s_check_fn = NULL;
+static DrawPrepWorkerExecFn s_worker_exec_fn = NULL;
+static DrawPrepBeginBatchFn s_begin_batch_fn = NULL;
+static DrawPrepMergeFn      s_merge_fn = NULL;
+static DrawPrepWakeFn       s_wake_fn = NULL;
 
 static DrawPrepSnap*   s_snaps = NULL;
 static DrawPrepVFPlan* s_plans = NULL;
@@ -41,7 +45,37 @@ static uint32_t s_nsnaps = 0;
 static uint32_t s_nrecs = 0;   /* non-merged draw records in current batch */
 static uint32_t s_nplans = 0;
 static uint32_t s_const_used = 0;
+static uint32_t s_pub_snaps = 0;
 static int s_in_drain = 0;
+
+/* Step 2c: streaming chunk queue shared with existing VTX_ASYNC va_thread workers. */
+#define DRAWPREP_MAX_CHUNKS ((DRAWPREP_MAX_SNAPS + DRAWPREP_CHUNK_SIZE - 1u) / DRAWPREP_CHUNK_SIZE + 4u)
+typedef struct { uint32_t lo, hi; } DrawPrepChunk;
+static DrawPrepChunk s_chunks[DRAWPREP_MAX_CHUNKS];
+static volatile LONG s_chunk_pub = 0;
+static volatile LONG s_chunk_claim = 0;
+static volatile LONG s_chunk_done = 0;
+static volatile LONG s_batch_active = 0;
+
+/* Cache-line padded per-worker timing accumulators (zero false sharing). */
+typedef struct __attribute__((aligned(64))) {
+    volatile uint64_t busy_ticks;
+    volatile uint64_t spin_ticks;
+    uint64_t last_busy;
+    uint64_t last_spin;
+} DrawPrepWorkerTime;
+static DrawPrepWorkerTime s_wtime[DRAWPREP_MAX_SLOTS];
+
+static inline uint64_t dp_qpc_now(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return (uint64_t)q.QuadPart;
+#else
+    return 0;
+#endif
+}
 
 /* Telemetry accumulators per A/B phase window. */
 #define DP_MED_MAX 512u
@@ -57,6 +91,11 @@ typedef struct {
     uint64_t snap_bytes;
     uint64_t full_cb;
     uint64_t snap_ticks;
+    uint64_t drain_wait_ticks;
+    uint64_t merge_ticks;
+    uint64_t worker_busy_ticks;
+    uint64_t worker_spin_ticks;
+    uint64_t dup_miss;
     uint64_t fb[DP_FB_COUNT];
     uint32_t exact_hist[DP_MED_MAX + 1u]; /* 0..511 exact, 512 = 512+ */
 } DrawPrepStats;
@@ -74,10 +113,10 @@ static void dp_init_env(void)
     s_dp_phase = (e && *e) ? (atoi(e) & 1) : -1;
 
     e = getenv("DRAWPREP_THREADS");
-    /* Step 2b: single-thread split only (no worker threads yet). */
-    s_dp_threads = (e && *e) ? atoi(e) : 0;
+    /* Step 2c: default 3 (reuses existing VTX_ASYNC workers); 0 = Step 2b single-thread split. */
+    s_dp_threads = (e && *e) ? atoi(e) : (int)DRAWPREP_MAX_WORKERS;
     if (s_dp_threads < 0) s_dp_threads = 0;
-    if (s_dp_threads > 0) s_dp_threads = 0;
+    if (s_dp_threads > (int)DRAWPREP_MAX_WORKERS) s_dp_threads = (int)DRAWPREP_MAX_WORKERS;
 
     e = getenv("DRAWPREP_MT_CHECK");
     s_dp_check = (e && *e == '1') ? 1 : 0;
@@ -151,6 +190,54 @@ void rsx_drawprep_register(DrawPrepExecFn exec_fn, DrawPrepCheckFn check_fn)
     s_check_fn = check_fn;
 }
 
+void rsx_drawprep_register_mt(DrawPrepWorkerExecFn worker_exec_fn,
+                              DrawPrepBeginBatchFn begin_batch_fn,
+                              DrawPrepMergeFn merge_fn,
+                              DrawPrepWakeFn wake_fn)
+{
+    s_worker_exec_fn = worker_exec_fn;
+    s_begin_batch_fn = begin_batch_fn;
+    s_merge_fn = merge_fn;
+    s_wake_fn = wake_fn;
+}
+
+int rsx_drawprep_has_work(void)
+{
+    return s_batch_active && (s_chunk_claim < s_chunk_pub);
+}
+
+int rsx_drawprep_worker_take(int worker_slot)
+{
+    if (!s_batch_active || !s_worker_exec_fn) return 0;
+    if (worker_slot < 0 || worker_slot >= (int)DRAWPREP_MAX_SLOTS) return 0;
+    LONG c;
+    for (;;) {
+        c = s_chunk_claim;
+        if (c >= s_chunk_pub) return 0;
+        if (InterlockedCompareExchange(&s_chunk_claim, c + 1, c) == c) break;
+    }
+    const uint64_t t0 = dp_qpc_now();
+    const DrawPrepChunk ch = s_chunks[(uint32_t)c];
+    for (uint32_t i = ch.lo; i < ch.hi; i++) {
+        const DrawPrepSnap* snap = &s_snaps[i];
+        const DrawPrepVFPlan* plan = &s_plans[snap->vf_plan_idx];
+        s_worker_exec_fn(worker_slot, i, snap, plan, s_consts);
+    }
+    const uint64_t t1 = dp_qpc_now();
+    if (worker_slot < (int)DRAWPREP_MAX_WORKERS) {
+        s_wtime[worker_slot].busy_ticks += (t1 - t0);
+    }
+    InterlockedIncrement(&s_chunk_done);
+    return 1;
+}
+
+void rsx_drawprep_note_worker_spin(int worker_slot, uint64_t ticks)
+{
+    if (worker_slot >= 0 && worker_slot < (int)DRAWPREP_MAX_WORKERS) {
+        s_wtime[worker_slot].spin_ticks += ticks;
+    }
+}
+
 void rsx_drawprep_note_fallback(int reason)
 {
     if (__builtin_expect(s_dp_en < 0, 0)) dp_init_env();
@@ -196,6 +283,38 @@ DrawPrepSnap* rsx_drawprep_push_begin(void)
     return &s_snaps[s_nsnaps];
 }
 
+const DrawPrepSnap* rsx_drawprep_snap_at(uint32_t idx)
+{
+    return (s_snaps && idx < DRAWPREP_MAX_SNAPS) ? &s_snaps[idx] : NULL;
+}
+
+const DrawPrepVFPlan* rsx_drawprep_plan_at(uint32_t idx)
+{
+    return (s_plans && idx < DRAWPREP_MAX_VFPLANS) ? &s_plans[idx] : NULL;
+}
+
+static void dp_publish_chunk(uint32_t lo, uint32_t hi, int wake)
+{
+    if (lo >= hi) return;
+    if (!s_batch_active) {
+        if (s_begin_batch_fn) s_begin_batch_fn();
+        s_chunk_pub = 0;
+        s_chunk_claim = 0;
+        s_chunk_done = 0;
+    }
+    const uint32_t c = (uint32_t)s_chunk_pub;
+    if (c < DRAWPREP_MAX_CHUNKS) {
+        s_chunks[c].lo = lo;
+        s_chunks[c].hi = hi;
+#ifdef _WIN32
+        MemoryBarrier();
+#endif
+        s_batch_active = 1;
+        InterlockedIncrement(&s_chunk_pub);
+        if (wake && s_wake_fn) s_wake_fn(1);
+    }
+}
+
 void rsx_drawprep_push_commit(uint64_t emit_qpc_ticks, uint32_t extra_bytes, int full_cb, int merged)
 {
     s_nsnaps++;
@@ -203,6 +322,13 @@ void rsx_drawprep_push_commit(uint64_t emit_qpc_ticks, uint32_t extra_bytes, int
     s_st.snap_bytes += sizeof(DrawPrepSnap) + (uint64_t)extra_bytes;
     s_st.snap_ticks += emit_qpc_ticks;
     if (full_cb) s_st.full_cb++;
+
+    /* Step 2c: streaming chunk dispatch as snapshots cross multiples of DRAWPREP_CHUNK_SIZE. */
+    if (s_dp_threads > 0 && s_worker_exec_fn && s_merge_fn &&
+        (s_nsnaps - s_pub_snaps) >= DRAWPREP_CHUNK_SIZE) {
+        dp_publish_chunk(s_pub_snaps, s_nsnaps, 1);
+        s_pub_snaps = s_nsnaps;
+    }
 }
 
 void* rsx_drawprep_chk_slot(uint32_t snap_idx, size_t rec_bytes)
@@ -228,17 +354,35 @@ static uint32_t dp_compute_median(const DrawPrepStats* st)
     return DP_MED_MAX;
 }
 
+static void dp_harvest_worker_time(void)
+{
+    for (uint32_t w = 0; w < DRAWPREP_MAX_WORKERS; w++) {
+        const uint64_t b = s_wtime[w].busy_ticks;
+        const uint64_t s = s_wtime[w].spin_ticks;
+        s_st.worker_busy_ticks += (b - s_wtime[w].last_busy);
+        s_st.worker_spin_ticks += (s - s_wtime[w].last_spin);
+        s_wtime[w].last_busy = b;
+        s_wtime[w].last_spin = s;
+    }
+}
+
 static void dp_flush_stats(int next_phase)
 {
+    dp_harvest_worker_time();
     if (s_st.phase >= 0 && s_st.frames > 0 && dp_telem_on()) {
         const uint32_t med = dp_compute_median(&s_st);
         const double snap_ms = (double)s_st.snap_ticks * s_qpc_to_ms;
+        const double drain_wait_ms = (double)s_st.drain_wait_ticks * s_qpc_to_ms;
+        const double merge_ms = (double)s_st.merge_ticks * s_qpc_to_ms;
+        const double worker_busy_ms = (double)s_st.worker_busy_ticks * s_qpc_to_ms;
+        const double worker_spin_ms = (double)s_st.worker_spin_ticks * s_qpc_to_ms;
         fprintf(stderr,
                 "[DRAWPREP_MT] phase=%d frames=%llu drains=%llu draws=%llu min_batch_draws=%llu "
                 "b1=%llu b2_7=%llu b8_15=%llu b16_63=%llu b64p=%llu median=%u "
                 "dw1=%llu dw2_7=%llu dw8_15=%llu dw16_63=%llu dw64p=%llu "
                 "dr_sync=%llu dr_merge=%llu dr_arrays=%llu dr_clear=%llu dr_split=%llu dr_cap=%llu dr_phase=%llu dr_other=%llu "
                 "snap_bytes=%llu full_cb=%llu snap_ms=%.6f "
+                "drain_wait_ms=%.6f merge_ms=%.6f worker_busy_ms=%.6f worker_spin_ms=%.6f dup_miss=%llu "
                 "fb_imm=%llu fb_prim=%llu fb_vf=%llu fb_merge=%llu fb_cap=%llu fb_inact=%llu fb_arrays=%llu\n",
                 s_st.phase,
                 (unsigned long long)s_st.frames,
@@ -267,6 +411,11 @@ static void dp_flush_stats(int next_phase)
                 (unsigned long long)s_st.snap_bytes,
                 (unsigned long long)s_st.full_cb,
                 snap_ms,
+                drain_wait_ms,
+                merge_ms,
+                worker_busy_ms,
+                worker_spin_ms,
+                (unsigned long long)s_st.dup_miss,
                 (unsigned long long)s_st.fb[DP_FB_IMM],
                 (unsigned long long)s_st.fb[DP_FB_PRIM],
                 (unsigned long long)s_st.fb[DP_FB_VF],
@@ -285,8 +434,10 @@ void rsx_drawprep_drain_ex(int cause)
 
     const uint32_t n = s_nsnaps;
     const uint32_t nrec = s_nrecs ? s_nrecs : 1u;
+    const uint32_t pub = s_pub_snaps;
     s_nsnaps = 0;
     s_nrecs = 0;
+    s_pub_snaps = 0;
     s_in_drain = 1;
 
     const int cur_phase = g_ab_phase;
@@ -304,13 +455,64 @@ void rsx_drawprep_drain_ex(int cause)
     else                  { s_st.b64p++;   s_st.dw64p   += nrec; }
     s_st.exact_hist[nrec < DP_MED_MAX ? nrec : DP_MED_MAX]++;
 
-    /* Step 2b: execute all snapshots in order on the FIFO thread. */
-    for (uint32_t i = 0; i < n; i++) {
-        const DrawPrepSnap* snap = &s_snaps[i];
-        const DrawPrepVFPlan* plan = &s_plans[snap->vf_plan_idx];
-        s_exec_fn(snap, plan, s_consts);
-        if (s_dp_check && snap->chk_valid && s_check_fn) {
-            s_check_fn(snap, i);
+    if (s_dp_threads > 0 && s_worker_exec_fn && s_merge_fn &&
+        (pub > 0 || n >= (uint32_t)s_dp_min_batch)) {
+        /* Publish any trailing snapshots not yet dispatched in 16-draw chunks. */
+        if (pub < n) {
+            uint32_t cur = pub;
+            while (cur < n) {
+                uint32_t hi = cur + DRAWPREP_CHUNK_SIZE;
+                if (hi > n) hi = n;
+                dp_publish_chunk(cur, hi, 0);
+                cur = hi;
+            }
+            if (s_wake_fn) {
+                LONG avail = s_chunk_pub - s_chunk_claim;
+                if (avail > 0) s_wake_fn(avail > s_dp_threads ? s_dp_threads : (int)avail);
+            }
+        }
+        /* FIFO thread helps execute remaining unclaimed chunks (slot DRAWPREP_MAX_WORKERS). */
+        while (rsx_drawprep_worker_take((int)DRAWPREP_MAX_WORKERS)) {}
+
+        /* Wait for in-flight worker chunks to finish. */
+        if (s_chunk_done < s_chunk_pub) {
+            const uint64_t tw0 = dp_qpc_now();
+            while (s_chunk_done < s_chunk_pub) {
+#ifdef _WIN32
+                YieldProcessor();
+#endif
+            }
+            s_st.drain_wait_ticks += (dp_qpc_now() - tw0);
+        }
+#ifdef _WIN32
+        MemoryBarrier();
+#endif
+        s_batch_active = 0;
+        s_chunk_pub = 0;
+        s_chunk_claim = 0;
+        s_chunk_done = 0;
+
+        /* Ordered merge pass + post-drain sampler table binding on FIFO thread. */
+        const uint64_t tm0 = dp_qpc_now();
+        uint64_t dup_miss = 0;
+        s_merge_fn(n, &dup_miss);
+        s_st.merge_ticks += (dp_qpc_now() - tm0);
+        s_st.dup_miss += dup_miss;
+
+        if (s_dp_check && s_check_fn) {
+            for (uint32_t i = 0; i < n; i++) {
+                if (s_snaps[i].chk_valid) s_check_fn(&s_snaps[i], i);
+            }
+        }
+    } else {
+        /* Step 2b single-thread split (or small batch < min_batch with no published chunks). */
+        for (uint32_t i = 0; i < n; i++) {
+            const DrawPrepSnap* snap = &s_snaps[i];
+            const DrawPrepVFPlan* plan = &s_plans[snap->vf_plan_idx];
+            s_exec_fn(snap, plan, s_consts);
+            if (s_dp_check && snap->chk_valid && s_check_fn) {
+                s_check_fn(snap, i);
+            }
         }
     }
 

@@ -13183,13 +13183,36 @@ static DWORD WINAPI va_thread(LPVOID p)
     const int idx = (int)InterlockedIncrement(&s_va_idx) - 1;   /* v242B */
     fprintf(stderr, "[THREADS] vertex worker hosttid=%lu%c", (unsigned long)GetCurrentThreadId(), 10);
     for (;;) {
-        if (idx >= s_va_active) { Sleep(10); continue; }   /* v242B lean: parked worker */
-        if (va_take()) { if (s_va_sleep > 0 && s_va_claim < s_va_sub) SetEvent(s_va_ev); continue; }
+        const int dp_n = rsx_drawprep_threads();
+        const int active_va = (idx < s_va_active);
+        const int active_dp = (dp_n > 0 && idx < dp_n);
+        if (!active_va && !active_dp) { Sleep(10); continue; }   /* v242B lean: parked worker */
+        if (active_dp && rsx_drawprep_worker_take(idx)) {
+            if (s_va_sleep > 0 && rsx_drawprep_has_work()) SetEvent(s_va_ev);
+            continue;
+        }
+        if (active_va && va_take()) {
+            if (s_va_sleep > 0 && s_va_claim < s_va_sub) SetEvent(s_va_ev);
+            continue;
+        }
         int it = 0; const int spin = s_va_spin;
-        while (s_va_claim >= s_va_sub && ++it < spin) YieldProcessor();
-        if (s_va_claim < s_va_sub) continue;
+        LARGE_INTEGER sq0, sq1;
+        const int time_spin = active_dp && rsx_drawprep_active();
+        if (time_spin) QueryPerformanceCounter(&sq0);
+        while ((!active_va || s_va_claim >= s_va_sub) &&
+               (!active_dp || !rsx_drawprep_has_work()) &&
+               ++it < spin) {
+            YieldProcessor();
+        }
+        if (time_spin) {
+            QueryPerformanceCounter(&sq1);
+            rsx_drawprep_note_worker_spin(idx, (uint64_t)(sq1.QuadPart - sq0.QuadPart));
+        }
+        if ((active_dp && rsx_drawprep_has_work()) || (active_va && s_va_claim < s_va_sub)) continue;
         InterlockedIncrement(&s_va_sleep);
-        if (s_va_claim >= s_va_sub) WaitForSingleObject(s_va_ev, 2);
+        if ((!active_dp || !rsx_drawprep_has_work()) && (!active_va || s_va_claim >= s_va_sub)) {
+            WaitForSingleObject(s_va_ev, 2);
+        }
         InterlockedDecrement(&s_va_sleep);
     }
     return 0;
@@ -16033,6 +16056,953 @@ static void dp_exec_snap(const DrawPrepSnap* snap, const DrawPrepVFPlan* plan, c
     s_vf_ok = saved_vf_ok;
 }
 
+/* ---- Step 2c: parallel draw prep worker pool (reuses VTX_ASYNC va_thread) ---- */
+static void dp_wake_workers(int nwant)
+{
+    if (s_va_n < 0) va_on();
+    if (!s_va_ev || s_va_sleep <= 0) return;
+    if (nwant < 1) nwant = 1;
+    if (nwant > (int)DRAWPREP_MAX_WORKERS) nwant = (int)DRAWPREP_MAX_WORKERS;
+    for (int i = 0; i < nwant && s_va_sleep > 0; i++) SetEvent(s_va_ev);
+}
+
+static void dp_read_guest_indices(u32 dma, u32 offset, u32 first, u32 n, u32* dst)
+{
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
+    const int local = ((dma & 0xF) == 0);
+    const u8* p = vm_base + cellGcmResolveLocated(local, offset);
+    if (((dma >> 4) & 0xF) == 1) {
+        const u8* q = p + (u64)first * 2u;
+        u32 j = 0;
+        const __m128i sw16 = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        for (; j + 8 <= n; j += 8) {
+            const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(q + (size_t)j * 2u)), sw16);
+#if defined(__AVX2__)
+            _mm256_storeu_si256((__m256i*)(dst + j), _mm256_cvtepu16_epi32(v));
+#else
+            _mm_storeu_si128((__m128i*)(dst + j), _mm_cvtepu16_epi32(v));
+            _mm_storeu_si128((__m128i*)(dst + j + 4), _mm_cvtepu16_epi32(_mm_srli_si128(v, 8)));
+#endif
+        }
+        for (; j < n; j++) dst[j] = ((u32)q[(size_t)j * 2u] << 8) | q[(size_t)j * 2u + 1u];
+    } else {
+        const u8* q = p + (u64)first * 4u;
+        u32 j = 0;
+#if defined(__AVX2__)
+        const __m256i sw32 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                              3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; j + 8 <= n; j += 8)
+            _mm256_storeu_si256((__m256i*)(dst + j), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(q + (size_t)j * 4u)), sw32));
+#else
+        const __m128i sw32 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; j + 4 <= n; j += 4)
+            _mm_storeu_si128((__m128i*)(dst + j), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(q + (size_t)j * 4u)), sw32));
+#endif
+        for (; j < n; j++) {
+            const u8* r = q + (size_t)j * 4u;
+            dst[j] = ((u32)r[0] << 24) | ((u32)r[1] << 16) | ((u32)r[2] << 8) | r[3];
+        }
+    }
+}
+
+static u64 dp_drw_plan_id(const VFAttr* vfa, u32 vpk, u32 stride)
+{
+    u64 k = vc_mix(0xD3A70223ull, ((u64)vpk << 32) | stride);
+    for (u32 i = 0; i < vpk && i < 16u; i++) {
+        const VFAttr* f = &vfa[i];
+        u32 d[4]; memcpy(d, f->def, sizeof d);
+        k = vc_mix(k, ((u64)f->mode << 56) | ((u64)f->type << 48) | ((u64)f->n << 40) | ((u64)f->local << 32) | i);
+        if (f->mode != 1 || f->n < 4) { k = vc_mix(k, ((u64)d[0] << 32) | d[1]); k = vc_mix(k, ((u64)d[2] << 32) | d[3]); }
+        if (f->mode == 1) { k = vc_mix(k, ((u64)f->off0 << 32) | f->stride); k = vc_mix(k, f->freq); }
+    }
+    return k;
+}
+
+static u64 dp_drw_psig(VFAttr* vfa, u32 vpk, u32 mn, u32 span)
+{
+    u64 h = 0x95160223ull;
+    for (u32 i = 0; i < vpk && i < 16u; i++) {
+        VFAttr* f = &vfa[i];
+        if (f->mode != 1) continue;
+        const u64 o0 = (u64)f->off0 + (u64)mn * f->stride;
+        const u64 o1 = (u64)f->off0 + (u64)(mn + span - 1u) * f->stride + 1u;
+        if (o1 > 0xFFFFFFFFull) return 0;
+        h = vc_mix(h, (u64)(uintptr_t)vf_ptr(f, (u32)o0));
+        if (!f->local) for (u64 a = ((o0 >> 20) + 1) << 20; a < o1; a += 1u << 20) h = vc_mix(h, (u64)(uintptr_t)vf_ptr(f, (u32)a));
+    }
+    return h;
+}
+
+enum {
+    DP_MISS_VC_STORE = 0,
+    DP_MISS_VB_UPLOAD = 1,
+    DP_MISS_FK_ONLY = 2
+};
+
+typedef struct {
+    uint32_t snap_idx;
+    uint8_t  kind;
+    uint8_t  cls;
+    uint8_t  has_fk;
+    uint8_t  has_dw;
+    u64      key;
+    u32      mn;
+    u32      span;
+    u32      bytes;
+    u32      nout;
+    size_t   stage_vtx_off;
+    size_t   stage_idx_off;
+    u32      fk_ix;
+    u64      fk_ik;
+    u64      fk_smp;
+    u32      dw_ix;
+    u64      dw_id;
+    u64      dw_ih;
+} DpVtxMiss;
+
+typedef struct __attribute__((aligned(64))) {
+    u32*       vlist;
+    u32        vlist_cap;
+    u32*       vlist_tmp;
+    u32        vlist_tmp_cap;
+    u32*       vht_key;
+    u32*       vht_val;
+    u32*       vht_gen;
+    u32        vht_g;
+    u8*        vtx_stage;
+    size_t     vtx_stage_cap;
+    size_t     vtx_stage_used;
+    DpVtxMiss* vtx_misses;
+    u32        vtx_miss_n;
+    u32        vtx_miss_cap;
+    uint32_t*  fp_misses;
+    u32        fp_miss_n;
+    u32        fp_miss_cap;
+    /* Per-worker FPCB_STAGE dedup cache */
+    float      fl[VP_FPCB_STRIDE / 4];
+    u32        fl_k;
+    u32        fl_slot;
+    u32        fl_frame;
+    int        fl_par;
+    /* Per-worker stats (merged at drain) */
+    u64        vc_hits, vc_hitv, drw_try, drw_hit, vc_fk_fast, vc_fk_bytes_saved;
+    u64        fpm_hit, fpr_fast, req_verts, req_draws;
+} DpWorkerCtx;
+
+static DpWorkerCtx s_dp_wctx[DRAWPREP_MAX_SLOTS];
+
+/* Read-only batch-start snapshots set on FIFO thread before workers run. */
+static int s_dp_b_vc_on = 0;
+static int s_dp_b_drw_on = 0;
+static int s_dp_b_sw = 0;
+static int s_dp_b_ww = 0;
+static int s_dp_b_vc_fk = 0;
+static int s_dp_b_vc_lru = 0;
+static int s_dp_b_wwok = 0;
+static u32 s_dp_b_ww_all = 0;
+static u32 s_dp_b_ww_g = 0;
+static int s_dp_b_fpr_fast = 0;
+static int s_dp_b_fp_memo = 0;
+static int s_dp_b_fp_meta = 0;
+static int s_dp_b_fp_snap = 1;
+static int s_dp_b_fpcb_stage = 1;
+static int s_dp_b_no_alpha = 0;
+static int s_dp_b_lod_sky = 0;
+static int s_dp_b_glass = 0;
+
+static u32* dp_w_vlist(DpWorkerCtx* w, u32 n)
+{
+    if (n > w->vlist_cap) {
+        u32 cap = w->vlist_cap ? w->vlist_cap : 4096u;
+        while (cap < n) cap <<= 1;
+        u32* p = (u32*)realloc(w->vlist, (size_t)cap * sizeof(u32));
+        if (!p) return NULL;
+        w->vlist = p; w->vlist_cap = cap;
+    }
+    return w->vlist;
+}
+
+static u32* dp_w_vlist_tmp(DpWorkerCtx* w, u32 n)
+{
+    if (n > w->vlist_tmp_cap) {
+        u32 cap = w->vlist_tmp_cap ? w->vlist_tmp_cap : 4096u;
+        while (cap < n) cap <<= 1;
+        u32* p = (u32*)realloc(w->vlist_tmp, (size_t)cap * sizeof(u32));
+        if (!p) return NULL;
+        w->vlist_tmp = p; w->vlist_tmp_cap = cap;
+    }
+    return w->vlist_tmp;
+}
+
+static size_t dp_w_stage_alloc(DpWorkerCtx* w, size_t bytes)
+{
+    const size_t align_used = (w->vtx_stage_used + 15u) & ~(size_t)15u;
+    const size_t need = align_used + bytes;
+    if (need > w->vtx_stage_cap) {
+        size_t cap = w->vtx_stage_cap ? w->vtx_stage_cap : (256u * 1024u);
+        while (cap < need) cap <<= 1;
+        u8* p = (u8*)realloc(w->vtx_stage, cap);
+        if (!p) return SIZE_MAX;
+        w->vtx_stage = p; w->vtx_stage_cap = cap;
+    }
+    w->vtx_stage_used = need;
+    return align_used;
+}
+
+static DpVtxMiss* dp_w_push_vtx_miss(DpWorkerCtx* w)
+{
+    if (w->vtx_miss_n >= w->vtx_miss_cap) {
+        u32 cap = w->vtx_miss_cap ? (w->vtx_miss_cap << 1) : 256u;
+        DpVtxMiss* p = (DpVtxMiss*)realloc(w->vtx_misses, (size_t)cap * sizeof(DpVtxMiss));
+        if (!p) return NULL;
+        w->vtx_misses = p; w->vtx_miss_cap = cap;
+    }
+    DpVtxMiss* m = &w->vtx_misses[w->vtx_miss_n++];
+    memset(m, 0, sizeof(*m));
+    return m;
+}
+
+static void dp_w_push_fp_miss(DpWorkerCtx* w, uint32_t snap_idx)
+{
+    if (w->fp_miss_n >= w->fp_miss_cap) {
+        u32 cap = w->fp_miss_cap ? (w->fp_miss_cap << 1) : 256u;
+        uint32_t* p = (uint32_t*)realloc(w->fp_misses, (size_t)cap * sizeof(uint32_t));
+        if (!p) return;
+        w->fp_misses = p; w->fp_miss_cap = cap;
+    }
+    w->fp_misses[w->fp_miss_n++] = snap_idx;
+}
+
+static void dp_begin_batch(void)
+{
+    if (s_va_n < 0) va_on();
+    vcw_drain();
+    if (s_vc_tomb > VC_HT / 8) vc_ht_rebuild();
+
+    s_dp_b_vc_on = vc_on();
+    s_dp_b_drw_on = drw_active();
+    s_dp_b_sw = swd_use();
+    s_dp_b_ww = s_dp_b_sw ? 0 : ww_active();
+    s_dp_b_vc_fk = vc_fk_active() | s_dp_b_sw;
+    s_dp_b_vc_lru = vc_lru_exact();
+    s_dp_b_wwok = 0;
+    if (s_dp_b_ww) {
+        const LONG ep = s_ww_epoch;
+        if (s_ww_done == ep) s_dp_b_wwok = 1;
+        else if (s_ww_async) { if (s_ww_req != ep) { s_ww_req = ep; SetEvent(s_ww_ev); } }
+        else { ww_poll(); s_dp_b_wwok = 1; }
+        MemoryBarrier();
+        s_dp_b_ww_all = s_ww_all;
+        s_dp_b_ww_g = s_ww_g;
+    }
+    s_dp_b_fpr_fast = fpr_fast_on();
+    s_dp_b_fp_memo = fp_memo_on();
+    s_dp_b_fp_meta = fp_binding_meta_on();
+    {
+        static int s_fp_snap = -1, s_fpcb_st = -1, s_no_at = -1, s_glass_m = -1;
+        if (s_fp_snap < 0) { const char* e = getenv("FP_SNAPSHOT"); s_fp_snap = (e && *e == '0') ? 0 : 1; }
+        if (s_fpcb_st < 0) { const char* e = getenv("FPCB_STAGE"); s_fpcb_st = (e && *e == '0') ? 0 : 1; }
+        if (s_no_at < 0) s_no_at = getenv("NO_ALPHATEST") != NULL;
+        if (s_glass_m < 0) { const char* e = getenv("GLASS_NEEDS_BACKING"); s_glass_m = (e && *e) ? atoi(e) : 2; if (s_glass_m < 0 || s_glass_m > 2) s_glass_m = 2; }
+        extern volatile int g_abx;
+        s_dp_b_fp_snap = s_fp_snap;
+        s_dp_b_fpcb_stage = s_fpcb_st && !(g_abx & 0x20000000);
+        s_dp_b_no_alpha = s_no_at;
+        s_dp_b_lod_sky = (lod_sky_on() != 0) || (coarse_bias_level() != 0);
+        s_dp_b_glass = (s_glass_m == 1) || (s_glass_m == 2 && lod_sky_on() != 0);
+    }
+    if (s_dp_b_fp_snap && !s_fpsnap) s_fpsnap = (u8*)malloc(FPSNAP_BYTES);
+    /* Reset per-worker batch staging before workers start claiming chunks. */
+    for (u32 i = 0; i < DRAWPREP_MAX_SLOTS; i++) {
+        s_dp_wctx[i].vtx_stage_used = 0;
+        s_dp_wctx[i].vtx_miss_n = 0;
+        s_dp_wctx[i].fp_miss_n = 0;
+    }
+}
+
+static void dp_worker_write_fpcb(DpWorkerCtx* w, const DrawPrepSnap* snap, D3D12DrawRecord* dr,
+                                 const float* tsb, u32 kwords)
+{
+    float* const ts_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
+        + ((u64)snap->vp_parity * s_max_draws + snap->cb_slot) * VP_FPCB_STRIDE);
+    const u32 nw = 20u + kwords;
+    if (s_dp_b_fpcb_stage) {
+        if (w->fl_k == kwords && snap->cb_slot > w->fl_slot &&
+            w->fl_frame == snap->frame_no && w->fl_par == snap->vp_parity &&
+            !memcmp(w->fl, tsb, (size_t)nw * 4u) && !memcmp(&w->fl[280], &tsb[280], 16u)) {
+            dr->fcb_slot = w->fl_slot;
+        } else {
+            memcpy(ts_wc, tsb, (size_t)nw * 4u);
+            memcpy(&ts_wc[280], &tsb[280], 16u);
+            memcpy(w->fl, tsb, (size_t)nw * 4u);
+            memcpy(&w->fl[280], &tsb[280], 16u);
+            w->fl_k = kwords;
+            w->fl_slot = snap->cb_slot;
+            w->fl_frame = snap->frame_no;
+            w->fl_par = snap->vp_parity;
+        }
+    } else {
+        memcpy(ts_wc, tsb, (size_t)nw * 4u);
+        memcpy(&ts_wc[280], &tsb[280], 16u);
+    }
+}
+
+static void dp_exec_snap_worker(int wslot, uint32_t snap_idx, const DrawPrepSnap* snap,
+                                const DrawPrepVFPlan* plan, const float* const_arena)
+{
+    DpWorkerCtx* w = &s_dp_wctx[wslot];
+    VFAttr vfa[16];
+    memcpy(vfa, plan->vfa, sizeof(vfa));
+    const u32 vpk = snap->vpk;
+    const u32 stride = snap->vb_stride;
+    const u32 primitive = snap->primitive;
+    const u32 first = snap->first;
+    const u32 count = snap->count;
+    const u32 nout = snap->nout;
+    const int par = snap->vp_parity;
+    u32* ib = (u32*)(s_ib_map[par] + snap->ib_off);
+
+    u32 emitted = 0;
+    u32 rec = 0, rec_chunk = VC_CHUNK_ID;
+    int vc_done = 0;
+
+    int has_dw = 0;
+    u32 dw_ix = 0;
+    u64 dw_id = 0, dw_ih = 0;
+
+    /* 1. Try read-only DRW hit (fastest path: ~80-90% of draws). */
+    if (primitive == RSX_PRIMITIVE_TRIANGLES && s_dp_b_vc_on && s_dp_b_drw_on && !s_dp_b_vc_lru) {
+        extern uint8_t* vm_base;
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
+        const int local = ((snap->index_array_dma & 0xF) == 0);
+        const u32 isz = (((snap->index_array_dma >> 4) & 0xF) == 1) ? 2u : 4u;
+        const u8* p = vm_base + cellGcmResolveLocated(local, snap->index_array_offset) + (u64)first * isz;
+        dw_id = vc_mix(vc_mix(vc_mix(dp_drw_plan_id(vfa, vpk, stride), (u64)(uintptr_t)p), ((u64)first << 32) | count), isz);
+        dw_ix = vc_slot(dw_id) & (DRW_N - 1);
+        dw_ih = snap->drw_runact ? vc_mix(snap->drw_runih, ((u64)first << 32) | count)
+                                 : (u64)XXH3_64bits_withSeed(p, (size_t)count * isz, (XXH64_hash_t)0xD1D10223ull);
+        has_dw = 1;
+        w->drw_try++;
+        const DrwEnt* d = &s_drw[dw_ix];
+        if (d->id == dw_id && d->ib && d->ih == dw_ih) {
+            int clean = 0;
+            if (s_dp_b_sw) {
+                clean = ((u32)(snap->frame_no - d->hgen) < (u32)s_swd_ver);
+                for (int r = 0; clean && r < d->nr; r++) clean = swd_region_clean(d->lo[r], d->len[r], d->hgen);
+            } else if (s_dp_b_ww) {
+                clean = s_dp_b_wwok && (d->hgen > s_dp_b_ww_all);
+                for (int r = 0; clean && r < d->nr; r++) clean = ww_region_clean(d->lo[r], d->len[r], d->hgen);
+            }
+            if (clean && (u32)d->e < VC_ENTS) {
+                const VcEnt* x = &s_vc_ent[d->e];
+                if (x->live && x->key == d->key && x->data == d->data &&
+                    dp_drw_psig(vfa, vpk, d->mn, d->span) == d->psig) {
+                    s_vc_ent[d->e].last = snap->frame_no;
+                    memcpy(ib, d->ib, (size_t)d->n * 4u);
+                    emitted = d->span;
+                    rec = 0; rec_chunk = VC_CHUNK_ID;
+                    vc_done = 1;
+                    w->drw_hit++;
+                    w->vc_hits++; w->vc_hitv += d->span;
+                }
+            }
+        }
+    }
+
+    if (primitive == RSX_PRIMITIVE_TRIANGLES) {
+        w->req_verts += count;
+        w->req_draws++;
+    }
+
+    /* 2. On DRW miss, decode indices & probe VCACHE read-only or convert into per-worker staging. */
+    if (!vc_done) {
+        u32* L = dp_w_vlist(w, nout + 1u);
+        if (primitive == RSX_PRIMITIVE_TRIANGLES) {
+            dp_read_guest_indices(snap->index_array_dma, snap->index_array_offset, first, count, L);
+        } else {
+            u32* G = dp_w_vlist_tmp(w, count);
+            dp_read_guest_indices(snap->index_array_dma, snap->index_array_offset, first, count, G);
+            u32 o = 0, tris = count - 2u;
+            for (u32 t = 0; t < tris; t++) {
+                L[o++] = G[primitive == RSX_PRIMITIVE_TRIANGLE_FAN ? 0 : t];
+                L[o++] = G[t + 1u];
+                L[o++] = G[t + 2u];
+            }
+        }
+
+        if (s_dp_b_vc_on && !s_dp_b_vc_lru) {
+            u32 mn = 0xFFFFFFFFu, mx = 0;
+            vc_minmax_u32(L, nout, &mn, &mx);
+            const u32 span = mx - mn + 1u;
+            const u64 bytes = (u64)span * stride;
+            int c = 0;
+            if (mx >= mn && span <= nout && span <= 4096u) {
+                while (c < VC_CLASSES && (1024ull << c) < bytes + stride) c++;
+            } else {
+                c = VC_CLASSES;
+            }
+            if (c < VC_CLASSES) {
+                int keyed = 1, can_cache = 1;
+                u64 key = vc_mix(0xC0FFEEull, ((u64)mn << 32) | mx);
+                key = vc_mix(key, vpk);
+                const u8* lo[48]; u32 len[48]; int nr = 0;
+                for (u32 i = 0; i < vpk && i < 16u; i++) {
+                    VFAttr* f = &vfa[i];
+                    if (f->mode == 2) { can_cache = 0; break; }
+                    u32 d[4]; memcpy(d, f->def, sizeof d);
+                    key = vc_mix(key, ((u64)f->mode << 56) | ((u64)f->type << 48) | ((u64)f->n << 40) | ((u64)f->local << 32) | i);
+                    if (f->mode != 1) { key = vc_mix(key, ((u64)d[0] << 32) | d[1]); key = vc_mix(key, ((u64)d[2] << 32) | d[3]); continue; }
+                    if (f->freq) { keyed = 0; break; }
+                    if (f->n < 4) { key = vc_mix(key, ((u64)d[0] << 32) | d[1]); key = vc_mix(key, ((u64)d[2] << 32) | d[3]); }
+                    key = vc_mix(key, ((u64)f->off0 << 32) | f->stride);
+                    u32 es;
+                    switch (f->type) { case 3: case 1: case 5: es = 2u * f->n; break; case 4: case 7: es = f->n; break; case 6: es = 4; break; default: es = 4u * f->n; }
+                    const u64 o0 = (u64)f->off0 + (u64)mn * f->stride;
+                    const u64 o1 = (u64)f->off0 + (u64)mx * f->stride + es;
+                    if (o1 > 0xFFFFFFFFull) { can_cache = 0; break; }
+                    if (!f->local && ((o0 >> 20) != ((o1 - 1) >> 20))) {
+                        for (u64 a = o0; a < o1 && nr < 46; ) {
+                            u64 pe = ((a >> 20) + 1) << 20; if (pe > o1) pe = o1;
+                            lo[nr] = vf_ptr(f, (u32)a); len[nr] = (u32)(pe - a); nr++;
+                            a = pe;
+                        }
+                        if (nr >= 46) { keyed = 0; break; }
+                        continue;
+                    }
+                    const u8* p0 = vf_ptr(f, (u32)o0);
+                    const u32 l = (u32)(o1 - o0);
+                    int merged = 0;
+                    for (int r = 0; r < nr; r++) {
+                        const u8* a = lo[r]; const u8* b = lo[r] + len[r];
+                        if (p0 <= b && p0 + l >= a) {
+                            const u8* na = p0 < a ? p0 : a;
+                            const u8* nb = (p0 + l) > b ? (p0 + l) : b;
+                            lo[r] = na; len[r] = (u32)(nb - na); merged = 1; break;
+                        }
+                    }
+                    if (!merged) { lo[nr] = p0; len[nr] = l; nr++; }
+                }
+
+                if (can_cache && keyed) {
+                    u32 fk_ix = 0; u64 fk_ik = 0, fk_smp = 0x51ED27ull; int has_fk = 0;
+                    if (s_dp_b_vc_fk) {
+                        u64 tot = 0;
+                        fk_ik = vc_mix(key, (u64)nr);
+                        for (int r = 0; r < nr; r++) {
+                            fk_ik = vc_mix(vc_mix(fk_ik, (u64)(uintptr_t)lo[r]), len[r]);
+                            if (!s_dp_b_ww && !s_dp_b_sw) fk_smp = vc_fk_probe(lo[r], len[r], fk_smp);
+                            tot += len[r];
+                        }
+                        fk_ix = vc_slot(fk_ik) & (VC_FK_N - 1);
+                        has_fk = 1;
+                        const VcFk* m = &s_vc_fk[fk_ix];
+                        int same = 0;
+                        if (m->ik == fk_ik && (!s_dp_b_ww || s_dp_b_wwok)) {
+                            if (s_dp_b_sw) {
+                                int mc = 1;
+                                for (int r = 0; mc && r < nr; r++) mc = swd_region_clean(lo[r], len[r], m->pad);
+                                same = mc && (u32)(snap->frame_no - m->vf) < (u32)s_swd_ver;
+                            } else if (s_dp_b_ww) {
+                                same = m->pad > s_dp_b_ww_all;
+                                for (int r = 0; same && r < nr; r++) same = ww_region_clean(lo[r], len[r], m->pad);
+                            } else {
+                                same = (m->smp == fk_smp && (u32)(snap->frame_no - m->vf) < (u32)s_vc_fk_ver);
+                            }
+                        }
+                        if (same) {
+                            u32 sl;
+                            const int e2 = vc_find(m->full, &sl);
+                            if (e2 >= 0) {
+                                s_vc_ent[e2].last = snap->frame_no;
+                                vc_ib_fill(ib, L, nout, s_vc_ht[sl].data / stride - mn);
+                                emitted = span; rec = 0; rec_chunk = VC_CHUNK_ID; vc_done = 1;
+                                w->vc_fk_fast++; w->vc_fk_bytes_saved += tot;
+                                w->vc_hits++; w->vc_hitv += span;
+                                if (has_dw) {
+                                    const size_t ioff = dp_w_stage_alloc(w, (size_t)nout * 4u);
+                                    DpVtxMiss* vm = (ioff != SIZE_MAX) ? dp_w_push_vtx_miss(w) : NULL;
+                                    if (vm) {
+                                        memcpy(w->vtx_stage + ioff, L, (size_t)nout * 4u);
+                                        vm->snap_idx = snap_idx; vm->kind = DP_MISS_FK_ONLY;
+                                        vm->has_fk = 0; vm->has_dw = 1;
+                                        vm->dw_ix = dw_ix; vm->dw_id = dw_id; vm->dw_ih = dw_ih;
+                                        vm->nout = nout; vm->stage_idx_off = ioff;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!vc_done) {
+                        u64 fk = key;
+                        for (int r = 0; r < nr; r++) fk = vc_hash_bytes(lo[r], len[r], fk);
+                        if (!fk) fk = 1;
+                        u32 sl;
+                        const int e = vc_find(fk, &sl);
+                        if (e >= 0) {
+                            s_vc_ent[e].last = snap->frame_no;
+                            vc_ib_fill(ib, L, nout, s_vc_ht[sl].data / stride - mn);
+                            emitted = span; rec = 0; rec_chunk = VC_CHUNK_ID; vc_done = 1;
+                            w->vc_hits++; w->vc_hitv += span;
+                            if (has_fk || has_dw) {
+                                size_t ioff = 0;
+                                if (has_dw) {
+                                    ioff = dp_w_stage_alloc(w, (size_t)nout * 4u);
+                                    if (ioff != SIZE_MAX) memcpy(w->vtx_stage + ioff, L, (size_t)nout * 4u);
+                                    else has_dw = 0;
+                                }
+                                DpVtxMiss* vm = dp_w_push_vtx_miss(w);
+                                if (vm) {
+                                    vm->snap_idx = snap_idx; vm->kind = DP_MISS_FK_ONLY;
+                                    vm->key = fk; vm->has_fk = (uint8_t)has_fk; vm->has_dw = (uint8_t)has_dw;
+                                    vm->fk_ix = fk_ix; vm->fk_ik = fk_ik; vm->fk_smp = fk_smp;
+                                    vm->dw_ix = dw_ix; vm->dw_id = dw_id; vm->dw_ih = dw_ih;
+                                    vm->nout = nout; vm->stage_idx_off = ioff;
+                                }
+                            }
+                        } else {
+                            /* VCACHE miss: convert vertices on worker into per-worker CPU staging. */
+                            const size_t voff = dp_w_stage_alloc(w, (size_t)bytes);
+                            const size_t ioff = (voff != SIZE_MAX) ? dp_w_stage_alloc(w, (size_t)nout * 4u) : SIZE_MAX;
+                            DpVtxMiss* vm = (ioff != SIZE_MAX) ? dp_w_push_vtx_miss(w) : NULL;
+                            if (vm) {
+                                VPSlot* out = (VPSlot*)(w->vtx_stage + voff);
+                                VFAttr lvfa[16]; memcpy(lvfa, vfa, sizeof lvfa);
+                                for (u32 q = 0; q < span; q++)
+                                    read_vp_vertex_fast_k(NULL, lvfa, vpk, mn + q, &out[(size_t)q * vpk]);
+                                memcpy(w->vtx_stage + ioff, L, (size_t)nout * 4u);
+                                vm->snap_idx = snap_idx; vm->kind = DP_MISS_VC_STORE;
+                                vm->cls = (uint8_t)c; vm->key = fk;
+                                vm->mn = mn; vm->span = span; vm->bytes = (u32)bytes; vm->nout = nout;
+                                vm->stage_vtx_off = voff; vm->stage_idx_off = ioff;
+                                vm->has_fk = (uint8_t)has_fk; vm->fk_ix = fk_ix; vm->fk_ik = fk_ik; vm->fk_smp = fk_smp;
+                                vm->has_dw = (uint8_t)has_dw; vm->dw_ix = dw_ix; vm->dw_id = dw_id; vm->dw_ih = dw_ih;
+                                emitted = span; rec = 0; rec_chunk = VC_CHUNK_ID; vc_done = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3. Uncacheable draw: convert unique vertices into worker staging, write final ib[j] = local_idx. */
+        if (!vc_done) {
+            u32 mn = 0xFFFFFFFFu, mx = 0;
+            for (u32 j = 0; j < nout; j++) { u32 v = L[j]; if (v < mn) mn = v; if (v > mx) mx = v; }
+            const u32 span = (mx >= mn) ? (mx - mn + 1u) : 0u;
+            u32 uq = 0;
+            size_t voff = SIZE_MAX;
+            if (span && span <= nout && span <= (1u << 20)) {
+                voff = dp_w_stage_alloc(w, (size_t)span * stride);
+                if (voff != SIZE_MAX) {
+                    VPSlot* out = (VPSlot*)(w->vtx_stage + voff);
+                    VFAttr lvfa[16]; memcpy(lvfa, vfa, sizeof lvfa);
+                    for (u32 q = 0; q < span; q++)
+                        read_vp_vertex_fast_k(NULL, lvfa, vpk, mn + q, &out[(size_t)q * vpk]);
+                    for (u32 j = 0; j < nout; j++) ib[j] = L[j] - mn;
+                    uq = span;
+                }
+            } else {
+                if (!w->vht_key) {
+                    w->vht_key = (u32*)malloc(VIB_HT_MAX * sizeof(u32));
+                    w->vht_val = (u32*)malloc(VIB_HT_MAX * sizeof(u32));
+                    w->vht_gen = (u32*)calloc(VIB_HT_MAX, sizeof(u32));
+                }
+                u32 sz = 1024u; while (sz < 2u * nout && sz < VIB_HT_MAX) sz <<= 1;
+                if (w->vht_key && w->vht_val && w->vht_gen && sz >= 2u * nout) {
+                    if (++w->vht_g == 0) { memset(w->vht_gen, 0, VIB_HT_MAX * sizeof(u32)); w->vht_g = 1; }
+                    const u32 g = w->vht_g, mask = sz - 1u;
+                    voff = dp_w_stage_alloc(w, (size_t)nout * stride);
+                    if (voff != SIZE_MAX) {
+                        VPSlot* out = (VPSlot*)(w->vtx_stage + voff);
+                        VFAttr lvfa[16]; memcpy(lvfa, vfa, sizeof lvfa);
+                        for (u32 j = 0; j < nout; j++) {
+                            const u32 vi = L[j];
+                            u32 h = (vi * 0x9E3779B1u) & mask;
+                            for (;;) {
+                                if (w->vht_gen[h] != g) {
+                                    w->vht_gen[h] = g; w->vht_key[h] = vi; w->vht_val[h] = uq;
+                                    read_vp_vertex_fast_k(NULL, lvfa, vpk, vi, &out[(size_t)uq * vpk]);
+                                    ib[j] = uq++;
+                                    break;
+                                }
+                                if (w->vht_key[h] == vi) { ib[j] = w->vht_val[h]; break; }
+                                h = (h + 1u) & mask;
+                            }
+                        }
+                    }
+                }
+            }
+            if (uq && voff != SIZE_MAX) {
+                DpVtxMiss* vm = dp_w_push_vtx_miss(w);
+                if (vm) {
+                    vm->snap_idx = snap_idx; vm->kind = DP_MISS_VB_UPLOAD;
+                    vm->span = uq; vm->bytes = uq * stride; vm->stage_vtx_off = voff;
+                }
+            }
+            emitted = uq; rec = 0; rec_chunk = 0;
+        }
+    }
+
+    /* 4. Fill disjoint D3D12DrawRecord (samp_tbl filled post-drain on FIFO thread). */
+    D3D12DrawRecord* dr = &s_d3d.draws[snap->draw_idx];
+    dr->vb_byte_offset = rec;
+    dr->vb_chunk       = rec_chunk;
+    dr->vb_stride      = stride;
+    dr->vertex_count   = emitted;
+    dr->topology       = RSX_TOPOLOGY_TRIANGLES;
+    dr->textured       = snap->tex_bound;
+    dr->is_vp          = 1;
+    dr->fp_addr        = snap->fp_addr;
+    dr->fp_exp32       = snap->fp_exp32;
+    dr->cull           = snap->cull;
+    dr->sref           = snap->sref;
+    dr->zmin           = snap->zmin;
+    dr->zmax           = snap->zmax;
+    dr->dbmin          = snap->dbmin;
+    dr->dbmax          = snap->dbmax;
+    dr->begin_epoch    = snap->begin_epoch;
+    dr->cmask          = snap->cmask;
+    dr->mrtk           = snap->mrtk;
+    dr->alpha_ctl      = snap->alpha_ctl;
+    for (int _u = 0; _u < RSX_D3D_TEX_UNITS; _u++) {
+        dr->tex[_u].off   = snap->cur_texs[_u].off;
+        dr->tex[_u].raw   = snap->cur_texs[_u].raw;
+        dr->tex[_u].w     = snap->cur_texs[_u].w;
+        dr->tex[_u].h     = snap->cur_texs[_u].h;
+        dr->tex[_u].fmt   = snap->cur_texs[_u].fmt;
+        dr->tex[_u].ctrl1 = snap->cur_texs[_u].ctrl1;
+        dr->tex[_u].mips  = snap->cur_texs[_u].mips;
+        dr->tex[_u].zf    = snap->cur_texs[_u].zf;
+        dr->tex[_u].cube  = snap->cur_texs[_u].cube;
+        dr->tex[_u].set   = snap->cur_texs[_u].set;
+        dr->tex_rt[_u]    = -1;
+    }
+    dr->tex_slot    = -1;
+    dr->samp_tbl    = 0;
+    dr->vs_idx      = snap->vs_idx;
+    dr->is_clear    = 0;
+    dr->blend       = snap->blend;
+    dr->blend_key   = snap->blend_key;
+    dr->rt_off      = snap->rt_off;
+    dr->rt_w        = snap->rt_w;
+    dr->rt_h        = snap->rt_h;
+    dr->rt_mrt[0]   = snap->rt_mrt[0];
+    dr->rt_mrt[1]   = snap->rt_mrt[1];
+    dr->rt_mrt[2]   = snap->rt_mrt[2];
+    dr->ct          = snap->ct;
+    dr->zeta_off    = snap->zeta_off;
+    dr->zw          = snap->zw;
+    dr->zh          = snap->zh;
+    dr->zsamp_zs    = -1;
+    dr->zsamp_rt    = -1;
+    dr->shkey       = 0;
+    dr->shz[0] = dr->shz[1] = dr->shz[2] = dr->shz[3] = -1;
+    dr->disp_off    = snap->disp_off;
+    dr->rt_fmt      = snap->rt_fmt;
+    dr->vp_x        = snap->vp_x;
+    dr->vp_y        = snap->vp_y;
+    dr->vp_w        = snap->vp_w;
+    dr->vp_h        = snap->vp_h;
+    dr->cb_slot     = snap->cb_slot;
+    dr->vcb_slot    = snap->cb_slot;
+    dr->fcb_slot    = snap->cb_slot;
+    dr->ib_off      = snap->ib_off;
+    dr->index_count = nout;
+    dr->ib_stamp    = snap->frame_no;
+    dr->fp_meta_valid = 0;
+
+    /* 5. Vertex CB (b0): 100% disjoint per cb_slot, lock-free. */
+    const u32 slot = snap->cb_slot;
+    if (s_d3d.vp_cb_mapped && slot < s_max_draws) {
+        if (snap->vcb_reuse_slot != UINT32_MAX) {
+            dr->vcb_slot = snap->vcb_reuse_slot;
+        } else {
+            char* dst = (char*)s_d3d.vp_cb_mapped
+                + ((u64)par * s_max_draws + slot) * VP_CB_STRIDE;
+            const float* src = const_arena + snap->const_arena_off;
+            if (!snap->const_full && snap->const_nruns > 0) {
+                u32 foff = 0;
+                for (u32 r = 0; r < snap->const_nruns; r++) {
+                    const u32 s = snap->cruns[r].start;
+                    const u32 len = snap->cruns[r].len;
+                    memcpy(dst + (size_t)s * 16u, src + foff, (size_t)len * 16u);
+                    foff += len * 4u;
+                }
+            } else {
+                memcpy(dst, src, (size_t)RSX_MAX_VERTEX_CONSTANTS * 16u);
+            }
+            float* vpx_wc = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16u);
+            __attribute__((aligned(32))) float vpx[8];
+            vpx[0] = vpx[1] = vpx[3] = 1.0f;
+            vpx[4] = vpx[5] = vpx[7] = 0.0f;
+            if (snap->vp_scale_z != 0.0f) {
+                vpx[2] = snap->vp_scale_z;
+                vpx[6] = snap->vp_offset_z;
+            } else if (zflat_on() && (snap->vp_offset_z != 0.0f || snap->clip_min == snap->clip_max)) {
+                float zo = (snap->vp_offset_z != 0.0f) ? snap->vp_offset_z : snap->clip_min;
+                if (!(zo >= 0.0f)) zo = 0.0f;
+                if (zo > 1.0f) zo = 1.0f;
+                vpx[2] = 0.0f;
+                vpx[6] = zo;
+            } else {
+                vpx[2] = 1.0f;
+                vpx[6] = 0.0f;
+            }
+            memcpy(vpx_wc, vpx, sizeof vpx);
+        }
+
+        /* 6. Fragment CB (b1): read-only FPR_FAST or fp_memo_match + s_fpsc hit; queue miss to FIFO. */
+        if (s_d3d.vp_fpcb_mapped) {
+            if (dr->fp_addr && (s_dp_b_lod_sky || s_dp_b_glass)) {
+                dp_w_push_fp_miss(w, snap_idx);
+            } else {
+                __attribute__((aligned(64))) float tsb[VP_FPCB_STRIDE / 4];
+                u32 kwords = 0;
+                int fp_ok = 1;
+                for (int _u = 0; _u < 4; _u++) {
+                    float sx = 1.0f, sy = 1.0f;
+                    if (dr->tex[_u].set && (dr->tex[_u].fmt & 0x40) && dr->tex[_u].w && dr->tex[_u].h) {
+                        sx = 1.0f / (float)dr->tex[_u].w;
+                        sy = 1.0f / (float)dr->tex[_u].h;
+                    }
+                    tsb[_u * 4 + 0] = sx; tsb[_u * 4 + 1] = sy; tsb[_u * 4 + 2] = 0.0f; tsb[_u * 4 + 3] = 0.0f;
+                }
+                if (!s_dp_b_no_alpha) {
+                    tsb[16] = (float)((dr->alpha_ctl >> 16) & 1u);
+                    tsb[17] = (float)(dr->alpha_ctl & 0xFFu) / 255.0f;
+                    tsb[18] = (float)((dr->alpha_ctl >> 8) & 0x07u);
+                    tsb[19] = 0.0f;
+                } else {
+                    tsb[16] = 0.0f; tsb[17] = 0.0f; tsb[18] = 7.0f; tsb[19] = 0.0f;
+                }
+                if ((dr->cull >> 29) & 1u) {
+                    tsb[16] = 1.0f; tsb[17] = 0.5f; tsb[18] = 6.0f; tsb[19] = 0.0f;
+                }
+                {
+                    float wx = 1.0f, wy = 1.0f;
+                    if (s_res_scale > 1.0f) {
+                        u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width;
+                        u32 gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
+                        if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
+                        u32 pw = gw0, ph = gh0; particle_size(&pw, &ph);
+                        wx = (float)gw0 / (float)pw; wy = (float)gh0 / (float)ph;
+                    }
+                    tsb[280] = wx; tsb[281] = wy; tsb[282] = 1.0f; tsb[283] = 1.0f;
+                }
+                if (dr->fp_addr) {
+                    extern uint8_t* vm_base;
+                    extern u32 cellGcmResolveLocated(int, u32);
+                    const u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1, dr->fp_addr & ~0x3u);
+                    if (vm_base && foff != 0xFFFFFFFFu) {
+                        const u8* src = vm_base + foff;
+                        const FpMemo* m = &s_fpm[((dr->fp_addr >> 2) * 2654435761u) >> 23];
+                        u32 mh = 0;
+                        if (s_dp_b_fpr_fast && s_dp_b_fp_snap && s_dp_b_fp_memo &&
+                            m->addr == dr->fp_addr && m->len && m->sp &&
+                            m->sep == s_fpsnap_ep && m->spar == (u32)par &&
+                            memcmp(src, m->sp, m->len) == 0) {
+                            memcpy(&tsb[20], m->klast, (size_t)m->skw * 4u);
+                            dr->fp_uc = m->sp;
+                            dr->fp_uh = m->smh;
+                            kwords = m->skw;
+                            if (s_dp_b_fp_meta) {
+                                dr->fp_code_hash = m->code_hash;
+                                dr->fp_const_count = m->const_count;
+                                dr->fp_tex_mask = m->tex_mask;
+                                dr->fp_meta_valid = 1;
+                            }
+                            w->fpm_hit++; w->fpr_fast++;
+                        } else if (s_dp_b_fp_memo && m->addr == dr->fp_addr && m->len &&
+                                   fp_memo_match(m, src, &tsb[20], &mh)) {
+                            const u8* uc_ = NULL;
+                            if (s_dp_b_fp_snap) {
+                                const u32 fslot = ((dr->fp_addr >> 2) * 2654435761u ^ mh) & 1023u;
+                                if (s_fpsc_a[par][fslot].p && s_fpsc_a[par][fslot].addr == dr->fp_addr &&
+                                    s_fpsc_a[par][fslot].h == mh && s_fpsc_a[par][fslot].len == m->len &&
+                                    memcmp(s_fpsc_a[par][fslot].p, src, m->len) == 0) {
+                                    uc_ = s_fpsc_a[par][fslot].p;
+                                }
+                            }
+                            if (!s_dp_b_fp_snap || uc_) {
+                                dr->fp_uc = uc_;
+                                dr->fp_uh = uc_ ? mh : 0;
+                                kwords = 4u * (m->nisk < FP_K_SLOTS ? m->nisk : FP_K_SLOTS);
+                                if (s_dp_b_fp_meta && uc_) {
+                                    dr->fp_code_hash = m->code_hash;
+                                    dr->fp_const_count = m->const_count;
+                                    dr->fp_tex_mask = m->tex_mask;
+                                    dr->fp_meta_valid = 1;
+                                }
+                                w->fpm_hit++;
+                            } else {
+                                fp_ok = 0;
+                            }
+                        } else {
+                            fp_ok = 0;
+                        }
+                    }
+                }
+                if (fp_ok) dp_worker_write_fpcb(w, snap, dr, tsb, kwords);
+                else dp_w_push_fp_miss(w, snap_idx);
+            }
+        }
+    }
+}
+
+static void dp_merge_batch(uint32_t nsnaps, uint64_t* out_dup_miss)
+{
+    u64 dup_miss = 0;
+
+    /* Save/restore global vertex plan in case drw_store is called during merge. */
+    VFAttr saved_vfa[16];
+    memcpy(saved_vfa, s_vfa, sizeof(saved_vfa));
+    const u32 saved_vpk = s_vpk;
+    const int saved_vf_ok = s_vf_ok;
+
+    /* 1. Ordered 4-way merge of vertex misses by snap_idx. */
+    u32 vpos[DRAWPREP_MAX_SLOTS] = {0, 0, 0, 0};
+    for (;;) {
+        int best_w = -1;
+        uint32_t best_idx = UINT32_MAX;
+        for (int wi = 0; wi < (int)DRAWPREP_MAX_SLOTS; wi++) {
+            if (vpos[wi] < s_dp_wctx[wi].vtx_miss_n) {
+                const uint32_t si = s_dp_wctx[wi].vtx_misses[vpos[wi]].snap_idx;
+                if (si < best_idx) { best_idx = si; best_w = wi; }
+            }
+        }
+        if (best_w < 0) break;
+        DpWorkerCtx* w = &s_dp_wctx[best_w];
+        const DpVtxMiss* vm = &w->vtx_misses[vpos[best_w]++];
+        const DrawPrepSnap* snap = rsx_drawprep_snap_at(vm->snap_idx);
+        const DrawPrepVFPlan* plan = rsx_drawprep_plan_at(snap->vf_plan_idx);
+        D3D12DrawRecord* dr = &s_d3d.draws[snap->draw_idx];
+        const int par = snap->vp_parity;
+        const u32 stride = snap->vb_stride;
+
+        if (vm->kind == DP_MISS_VC_STORE) {
+            u32* ib = (u32*)(s_ib_map[par] + snap->ib_off);
+            const u32* L = (const u32*)(w->vtx_stage + vm->stage_idx_off);
+            u32 sl;
+            int e = vc_find(vm->key, &sl);
+            if (e >= 0) {
+                /* Key dedup: an earlier draw in this batch already inserted this exact key. */
+                dup_miss++;
+                s_vc_ent[e].last = snap->frame_no;
+                vc_ib_fill(ib, L, vm->nout, s_vc_ht[sl].data / stride - vm->mn);
+                s_vc_hits++; s_vc_hitv += vm->span;
+            } else {
+                vp_reserve(vm->span);
+                u32 blk = 0;
+                if (s_vc_ncp[par] < VC_COPIES && s_vpc_res[par][s_vpc_cur]) e = vc_alloc(vm->cls, &blk);
+                if (e >= 0) {
+                    const u32 data = (blk + stride - 1u) / stride * stride;
+                    VcEnt* x = &s_vc_ent[e];
+                    x->key = vm->key; x->data = data; x->last = snap->frame_no; x->live = 1;
+                    vc_lru_front(e);
+                    vc_ht_insert(vm->key, e);
+                    memcpy(vp_cur_base() + s_d3d.vp_vb_offset, w->vtx_stage + vm->stage_vtx_off, vm->bytes);
+                    VcCopy* cp = &s_vc_cp[par][s_vc_ncp[par]++];
+                    cp->chunk = s_vpc_cur; cp->src = s_d3d.vp_vb_offset; cp->dst = data; cp->bytes = vm->bytes;
+                    dp_vc_shadow_copy(par, cp);
+                    s_d3d.vp_vb_offset += vm->bytes;
+                    vc_ib_fill(ib, L, vm->nout, data / stride - vm->mn);
+                    s_vc_miss++; s_vc_missv += vm->span;
+                } else {
+                    /* Rare vc_alloc failure: upload directly to current VB chunk. */
+                    s_vc_fail++;
+                    const u32 vboff = s_d3d.vp_vb_offset;
+                    memcpy(vp_cur_base() + vboff, w->vtx_stage + vm->stage_vtx_off, vm->bytes);
+                    s_d3d.vp_vb_offset += vm->bytes;
+                    dr->vb_byte_offset = vboff;
+                    dr->vb_chunk = s_vpc_cur;
+                    vc_ib_fill(ib, L, vm->nout, 0u - vm->mn);
+                }
+            }
+            if (vm->has_fk) {
+                VcFk* fm = &s_vc_fk[vm->fk_ix];
+                fm->ik = vm->fk_ik; fm->smp = vm->fk_smp; fm->full = vm->key; fm->vf = snap->frame_no;
+                fm->pad = s_dp_b_sw ? snap->frame_no : (s_ww_async ? s_dp_b_ww_g : s_dp_b_ww_g + 1u);
+                s_vc_fk_slow++;
+            }
+            if (vm->has_dw && e >= 0) {
+                memcpy(s_vfa, plan->vfa, sizeof(s_vfa));
+                s_vpk = plan->vpk; s_vf_ok = plan->vf_ok;
+                drw_store(&s_drw[vm->dw_ix], vm->dw_id, vm->dw_ih, L, vm->nout);
+            }
+        } else if (vm->kind == DP_MISS_VB_UPLOAD) {
+            vp_reserve(vm->span);
+            const u32 vboff = s_d3d.vp_vb_offset;
+            memcpy(vp_cur_base() + vboff, w->vtx_stage + vm->stage_vtx_off, vm->bytes);
+            s_d3d.vp_vb_offset += vm->bytes;
+            dr->vb_byte_offset = vboff;
+            dr->vb_chunk = s_vpc_cur;
+            dr->vertex_count = vm->span;
+        } else if (vm->kind == DP_MISS_FK_ONLY) {
+            if (vm->has_fk) {
+                VcFk* fm = &s_vc_fk[vm->fk_ix];
+                fm->ik = vm->fk_ik; fm->smp = vm->fk_smp; fm->full = vm->key; fm->vf = snap->frame_no;
+                fm->pad = s_dp_b_sw ? snap->frame_no : (s_ww_async ? s_dp_b_ww_g : s_dp_b_ww_g + 1u);
+                s_vc_fk_slow++;
+            }
+            if (vm->has_dw) {
+                const u32* L = (const u32*)(w->vtx_stage + vm->stage_idx_off);
+                memcpy(s_vfa, plan->vfa, sizeof(s_vfa));
+                s_vpk = plan->vpk; s_vf_ok = plan->vf_ok;
+                drw_store(&s_drw[vm->dw_ix], vm->dw_id, vm->dw_ih, L, vm->nout);
+            }
+        }
+    }
+
+    memcpy(s_vfa, saved_vfa, sizeof(s_vfa));
+    s_vpk = saved_vpk;
+    s_vf_ok = saved_vf_ok;
+
+    /* 2. Ordered 4-way merge of FP misses by snap_idx. */
+    u32 fpos[DRAWPREP_MAX_SLOTS] = {0, 0, 0, 0};
+    for (;;) {
+        int best_w = -1;
+        uint32_t best_idx = UINT32_MAX;
+        for (int wi = 0; wi < (int)DRAWPREP_MAX_SLOTS; wi++) {
+            if (fpos[wi] < s_dp_wctx[wi].fp_miss_n) {
+                const uint32_t si = s_dp_wctx[wi].fp_misses[fpos[wi]];
+                if (si < best_idx) { best_idx = si; best_w = wi; }
+            }
+        }
+        if (best_w < 0) break;
+        const uint32_t si = s_dp_wctx[best_w].fp_misses[fpos[best_w]++];
+        const DrawPrepSnap* snap = rsx_drawprep_snap_at(si);
+        D3D12DrawRecord* dr = &s_d3d.draws[snap->draw_idx];
+        vp_record_fpcb(snap->cb_slot, dr);
+    }
+
+    /* 3. Post-drain sampler table binding on FIFO thread (workers never touch samp_heap / D3D12). */
+    for (uint32_t i = 0; i < nsnaps; i++) {
+        const DrawPrepSnap* snap = rsx_drawprep_snap_at(i);
+        D3D12DrawRecord* dr = &s_d3d.draws[snap->draw_idx];
+        dr->samp_tbl = dp_samp_table_for_draw(snap, dr);
+    }
+
+    /* 4. Merge per-worker stats and reset staging. */
+    for (u32 wi = 0; wi < DRAWPREP_MAX_SLOTS; wi++) {
+        DpWorkerCtx* w = &s_dp_wctx[wi];
+        s_vc_hits += w->vc_hits; s_vc_hitv += w->vc_hitv;
+        s_drw_try += w->drw_try; s_drw_hit += w->drw_hit;
+        s_vc_fk_fast += w->vc_fk_fast; s_vc_fk_bytes_saved += w->vc_fk_bytes_saved;
+        s_fpm_hit += w->fpm_hit; s_fpr_fast += w->fpr_fast;
+        s_req_verts += w->req_verts; s_req_draws += w->req_draws;
+        w->vc_hits = w->vc_hitv = w->drw_try = w->drw_hit = 0;
+        w->vc_fk_fast = w->vc_fk_bytes_saved = w->fpm_hit = w->fpr_fast = 0;
+        w->req_verts = w->req_draws = 0;
+        w->vtx_stage_used = 0;
+        w->vtx_miss_n = 0;
+        w->fp_miss_n = 0;
+    }
+
+    if (out_dup_miss) *out_dup_miss = dup_miss;
+}
+
 static u64 dp_hash_cb_slot(const DrawPrepSnap* snap, u32 vcb_slot)
 {
     const char* dst = (const char*)s_d3d.vp_cb_mapped
@@ -17218,6 +18188,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     if (!s_d3d.draws) s_d3d.draws = s_draw_buf[0];   /* v59 */
     memset(&s_d3d, 0, sizeof(s_d3d));
     rsx_drawprep_register(dp_exec_snap, dp_check_snap);
+    rsx_drawprep_register_mt(dp_exec_snap_worker, dp_begin_batch, dp_merge_batch, dp_wake_workers);
     if (rsx_drawprep_enabled()) { extern void (*g_rsx_vtx_sync)(void); g_rsx_vtx_sync = rsx_vtx_sync; }
     tex_hash_reset();
     s_d3d.width = width;

@@ -208,6 +208,7 @@ class BenchTest(unittest.TestCase):
             "dw1=200 dw2_7=1800 dw8_15=3000 dw16_63=20000 dw64p=65000 "
             "dr_sync=500 dr_merge=800 dr_arrays=400 dr_clear=200 dr_split=0 dr_cap=0 dr_phase=50 dr_other=50 "
             "snap_bytes=104857600 full_cb=500 snap_ms=45.000000 "
+            "drain_wait_ms=12.000000 merge_ms=18.000000 worker_busy_ms=600.000000 worker_spin_ms=5.000000 dup_miss=40 "
             "fb_imm=100 fb_prim=200 fb_vf=0 fb_merge=300 fb_cap=0 fb_inact=0 fb_arrays=9400"
         )
         report, verdict = bench.render(bench.read_capture([*self.lines, dp_line]))
@@ -221,6 +222,10 @@ class BenchTest(unittest.TestCase):
         self.assertIn("| DRAWPREP_MT snapshot KB/frame | N/A | 1024.00 |", report)
         self.assertIn("| DRAWPREP_MT full 8KB const copies/frame | N/A | 5.00 |", report)
         self.assertIn("| DRAWPREP_MT snapshot emit (ms/frame) | N/A | 0.45 |", report)
+        self.assertIn("| DRAWPREP_MT drain wait (ms/frame) | N/A | 0.12 |", report)
+        self.assertIn("| DRAWPREP_MT merge (ms/frame) | N/A | 0.18 |", report)
+        self.assertIn("| DRAWPREP_MT worker busy (ms/frame) | N/A | 6.00 |", report)
+        self.assertIn("| DRAWPREP_MT dup miss/frame | N/A | 0.40 |", report)
         self.assertIn("| DRAWPREP_MT fb draw_arrays/frame | N/A | 94.00 |", report)
         self.assertNotIn("Diagnostic accounting: FAILED", report)
 
